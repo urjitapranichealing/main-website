@@ -34,22 +34,10 @@
   }
 
   /* ---------- dates and words ---------- */
-  const day = iso => new Date(iso + 'T00:00:00Z');
-  const month = d => d.toLocaleDateString('en-IN', { month: 'long', timeZone: 'UTC' });
-  function days(or) {
-    const s = data.settings;
-    if (!s.first || !s.last) return '';
-    const list = [];
-    for (let d = day(s.first); d <= day(s.last) && list.length < 11; d = new Date(+d + 864e5)) list.push(d);
-    const last = list[list.length - 1], y = last.getUTCFullYear();
-    if (list.length === 1) return `${last.getUTCDate()} ${month(last)} ${y}`;
-    const one = month(list[0]) === month(last);
-    if (list.length > 10) return `${list[0].getUTCDate()} ${month(list[0])} to ${day(s.last).getUTCDate()} ${month(day(s.last))} ${day(s.last).getUTCFullYear()}`;
-    const names = list.map(d => (one ? String(d.getUTCDate()) : `${d.getUTCDate()} ${month(d)}`));
-    return names.slice(0, -1).join(', ') + (or ? ' or ' : ' and ') + names[names.length - 1] + (one ? ' ' + month(last) : '') + ' ' + y;
-  }
-  const clock = t => { const [h, m] = t.split(':').map(Number); return ((h % 12) || 12) + (m ? ':' + String(m).padStart(2, '0') : '') + (h < 12 ? ' am' : ' pm'); };
-  const hours = () => `${clock(data.settings.from)} to ${clock(data.settings.until)}`;
+  // The dates and times come ready in words from the server: see schedule() in api/_lib/shop.js
+  const dates = or => (or ? data.settings.when.datesOr : data.settings.when.dates);
+  const anyDay = () => (data.settings.when.hours ? ` Collect ${data.settings.when.one ? '' : 'any day '}from ${data.settings.when.hours}.` : '');
+  const eachDay = () => (data.settings.when.lines.length ? `<div class="days"><b>Collection times</b>${data.settings.when.lines.map(l => `<div>${esc(l)}</div>`).join('')}</div>` : '');
   const place = () => data.settings.venue || data.settings.city;
   const extra = () => (data.settings.note ? ' ' + data.settings.note.replace(/\.$/, '') + '.' : '');
 
@@ -67,7 +55,15 @@
 
   /* ---------- cart ---------- */
   const MAX = 500;
-  const canBuy = o => o.price !== null && o.on;
+  const canBuy = o => o.price !== null && o.on && o.left !== 0;
+  const most = o => Math.min(MAX, o.left == null ? MAX : o.left);              // the most one person can add
+  const capped = (o, n) => (o.left != null && n > 0 && n >= o.left ? `only ${o.left} left` : '');
+  const sizeOf = key => { const [p, o] = key.split(':'), x = data.products.find(v => v.id === p); return x && x.opts.find(v => v.id === o); };
+  /** Forget products that are gone and lower quantities to what is left. */
+  function trimCart() {
+    for (const k of Object.keys(cart)) { const o = sizeOf(k); if (!o || !canBuy(o)) delete cart[k]; else cart[k] = Math.min(cart[k], most(o)); }
+    store.set('cart', cart);
+  }
   function lines() {
     const out = [];
     for (const p of data.products) for (const o of p.opts) {
@@ -79,18 +75,18 @@
   const total = () => lines().reduce((t, l) => t + l.qty * l.o.price, 0);
   const count = () => lines().reduce((t, l) => t + l.qty, 0);
   function setQty(key, n) {
-    n = Math.max(0, Math.min(MAX, Math.floor(Number(n)) || 0));
+    n = Math.max(0, Math.min(sizeOf(key) ? most(sizeOf(key)) : 0, Math.floor(Number(n)) || 0));
     if (n) cart[key] = n; else delete cart[key];
     store.set('cart', cart);
   }
 
   /* ---------- screens ---------- */
-  const stepper = (key, qty, small) => `<div class="step${small ? ' s' : ''}"><button type="button" data-q="-1" data-key="${esc(key)}" aria-label="One less">−</button><input type="number" inputmode="numeric" min="0" max="${MAX}" value="${qty}" data-key="${esc(key)}" aria-label="How many"><button type="button" data-q="1" data-key="${esc(key)}" aria-label="One more">+</button></div>`;
+  const stepper = (key, qty, small) => `<div class="step${small ? ' s' : ''}"><button type="button" data-q="-1" data-key="${esc(key)}" aria-label="One less">−</button><input type="number" inputmode="numeric" min="0" max="${MAX}" value="${qty}" data-key="${esc(key)}" aria-label="How many"><button type="button" data-q="1" data-key="${esc(key)}" aria-label="One more"${qty >= most(sizeOf(key)) ? ' disabled' : ''}>+</button></div>`;
   const back = (to, text) => `<div><button type="button" class="txt" data-go="${to}">← ${text}</button></div>`;
 
   function card(p) {
     const priced = p.opts.filter(o => o.price !== null);
-    const buy = priced.filter(o => o.on);
+    const buy = priced.filter(canBuy);
     const many = priced.length > 1;
     const min = Math.min(...priced.map(o => o.price)), max = Math.max(...priced.map(o => o.price));
     const one = priced[0];
@@ -103,7 +99,7 @@
     else act = `<button type="button" class="btn" data-q="1" data-key="${esc(key)}">Add to cart</button>`;
     const price = !priced.length ? '' : many ? (min === max ? money(min) : `${money(min)} to ${money(max)}`) : money(one.price);
     return `<article class="card${buy.length ? '' : ' out'}"><button type="button" class="pic" data-go="product/${esc(p.id)}" aria-label="See ${esc(p.name)}">${p.img ? `<img src="${esc(p.img)}" alt="" loading="lazy" width="480" height="600">` : ''}</button>
-      <div class="in"><b>${esc(p.name)}</b><div><span class="price">${price}</span> <span class="unit">${many || !one ? '' : esc(one.label)}</span></div><div class="act">${act}</div></div></article>`;
+      <div class="in"><b>${esc(p.name)}</b><div><span class="price">${price}</span> <span class="unit">${many || !one ? '' : esc([one.label, capped(one, cart[key])].filter(Boolean).join(', '))}</span></div><div class="act">${act}</div></div></article>`;
   }
 
   const screens = {
@@ -111,7 +107,7 @@
       const s = data.settings;
       const groups = CATS.map(([id, title]) => ({ id, title, items: data.products.filter(p => p.cat === id) })).filter(g => g.items.length);
       return `<div class="stack" style="gap:22px">
-        <section class="hero"><div><h1>Order now, collect at the retreat.</h1><p>${esc(days())} at ${esc(place())}. Collect any day from ${hours()}.${esc(extra())}</p><button type="button" class="txt" data-go="find">Already ordered? Find my order</button></div><img src="/images/retreat/banner.jpg" alt="Urjita bath salts, sprays and oils arranged on garden stones" width="1079" height="674"></section>
+        <section class="hero"><div><h1>Order now, collect at the retreat.</h1><p>${esc(dates())} at ${esc(place())}.${esc(anyDay())}${esc(extra())}</p>${eachDay()}<button type="button" class="txt" data-go="find">Already ordered? Find my order</button></div><img src="/images/retreat/banner.jpg" alt="Urjita bath salts, sprays and oils arranged on garden stones" width="1079" height="674"></section>
         <div class="chips" role="group" aria-label="Product types">${[{ id: 'all', title: 'All' }, ...groups].map(g => `<button type="button" class="chip" data-cat="${g.id}" aria-pressed="${cat === g.id}">${g.title}</button>`).join('')}</div>
         <div class="groups">${groups.filter(g => cat === 'all' || cat === g.id).map(g => `<section class="group${g.items.length < 3 ? ' n' + g.items.length : ''}"><h2>${g.title}</h2><div class="cards">${g.items.map(card).join('')}</div></section>`).join('') || '<p class="soft">No products to show yet.</p>'}</div></div>`;
     },
@@ -121,10 +117,10 @@
       const o = p.opts.find(x => x.id === picked[id] && canBuy(x)) || p.opts.find(canBuy);
       const key = o && p.id + ':' + o.id, qty = o ? cart[key] || 0 : 0;
       const sizes = p.opts.length > 1
-        ? `<div class="sizes" role="group" aria-label="Size or type">${p.opts.map(x => `<button type="button" class="size" data-size="${esc(x.id)}" data-p="${esc(p.id)}" aria-pressed="${x === o}"${canBuy(x) ? '' : ' disabled'}><b>${esc(x.label)}</b><span>${x.price === null ? 'Price coming soon' : x.on ? money(x.price) : 'Sold out'}</span></button>`).join('')}</div>`
+        ? `<div class="sizes" role="group" aria-label="Size or type">${p.opts.map(x => `<button type="button" class="size" data-size="${esc(x.id)}" data-p="${esc(p.id)}" aria-pressed="${x === o}"${canBuy(x) ? '' : ' disabled'}><b>${esc(x.label)}</b><span>${x.price === null ? 'Price coming soon' : canBuy(x) ? money(x.price) : 'Sold out'}</span></button>`).join('')}</div>`
         : `<div><span class="price big">${p.opts[0].price === null ? 'Price coming soon' : money(p.opts[0].price)}</span> <span class="soft">${esc(p.opts[0].label)}</span></div>`;
-      const buy = !o ? '<div class="sold">Not available now</div>'
-        : qty ? `${stepper(key, qty)}<button type="button" class="btn" data-go="cart">Go to cart</button>`
+      const buy = !o ? `<div class="sold">${p.opts.some(x => x.price !== null) ? 'Sold out' : 'Not available now'}</div>`
+        : qty ? `${stepper(key, qty)}${capped(o, qty) ? `<p class="soft small">${capped(o, qty)[0].toUpperCase() + capped(o, qty).slice(1)}</p>` : ''}<button type="button" class="btn" data-go="cart">Go to cart</button>`
           : `<button type="button" class="btn" data-q="1" data-key="${esc(key)}">Add to cart, ${money(o.price)}</button>`;
       return `<div class="stack" style="gap:14px">${back('products', 'All products')}<div class="one">${p.img ? `<img src="${esc(p.img)}" alt="${esc(p.name)}">` : ''}<div>
         <h1>${esc(p.name)}</h1><p class="soft">${esc(p.about)}</p>${sizes}${buy}
@@ -134,7 +130,7 @@
     cart() {
       const ls = lines();
       if (!ls.length) return `<div class="stack narrow"><h1>Your cart</h1><p class="soft">Nothing here yet.</p><div><button type="button" class="btn" data-go="products">See products</button></div></div>`;
-      return `<div class="stack narrow"><h1>Your cart</h1>${ls.map(l => `<div class="li"><img src="${esc(l.p.img)}" alt=""><div><b>${esc(l.p.name)}</b><div class="soft">${l.o.label ? esc(l.o.label) + ', ' : ''}${money(l.o.price)} each</div>${stepper(l.key, l.qty, true)}</div><span class="price">${money(l.qty * l.o.price)}</span></div>`).join('')}
+      return `<div class="stack narrow"><h1>Your cart</h1>${ls.map(l => `<div class="li"><img src="${esc(l.p.img)}" alt=""><div><b>${esc(l.p.name)}</b><div class="soft">${l.o.label ? esc(l.o.label) + ', ' : ''}${money(l.o.price)} each${capped(l.o, l.qty) ? ', ' + capped(l.o, l.qty) : ''}</div>${stepper(l.key, l.qty, true)}</div><span class="price">${money(l.qty * l.o.price)}</span></div>`).join('')}
         <div class="tot"><b>Total</b><span class="price big">${money(total())}</span></div>
         <button type="button" class="btn" data-go="details">Continue</button><button type="button" class="btn line" data-go="products">Add more products</button></div>`;
     },
@@ -144,7 +140,7 @@
         <label class="f">Name<input type="text" id="d-name" autocomplete="name" maxlength="80" value="${esc(me.name)}"></label>
         <label class="f">Mobile number<input type="tel" id="d-phone" autocomplete="tel" maxlength="20" value="${esc(me.phone)}"><small>We message you here about your order.</small></label>
         <label class="f">Email (optional)<input type="email" id="d-email" autocomplete="email" maxlength="120" value="${esc(me.email)}"></label>
-        <div class="box"><b>Collect at the retreat</b><div class="soft">${esc(place())}. ${esc(days(true))}, ${hours()}.${esc(extra())} We do not courier retreat orders.</div></div>
+        <div class="box"><b>Collect at the retreat</b><div class="soft">${esc(place())}. ${esc(dates(true))}${data.settings.when.hours ? ', ' + esc(data.settings.when.hours) : ''}.${esc(extra())} We do not courier retreat orders.</div>${eachDay()}</div>
         <p class="err" id="d-err" role="alert" hidden></p>
         <button type="submit" class="btn" id="d-pay">Pay ${money(total())}</button>
         <p class="soft small">By paying you agree to our <a href="/policies" target="_blank" rel="noopener">terms, privacy and refund policy</a>.</p></form>`;
@@ -165,7 +161,7 @@
       const text = `Hello Urjita, I have paid for retreat order ${o.no} (${money(o.total)}). My collection code is ${o.code}.`;
       return `<div class="stack narrow"><h1>${o.done === 3 ? 'Ready to collect' : 'Paid. Your order is in.'}</h1>
         <div class="code"><div>Show this code at the Urjita stall</div><strong>${esc(o.code)}</strong><span>Order ${esc(o.no)}</span></div>
-        <p class="soft">Collect it at ${esc(place())} on ${esc(days(true))}, any time from ${hours()}.${esc(extra())} Take a screenshot of this page so the code is handy.</p>
+        <p class="soft">Collect it at ${esc(place())} on ${esc(dates(true))}${data.settings.when.hours ? ', any time from ' + esc(data.settings.when.hours) : ''}.${esc(extra())} Take a screenshot of this page so the code is handy.</p>${eachDay()}
         <div class="box">${rows}<div class="r"><b>Paid</b><b>${money(o.total)}</b></div></div><div class="box">${steps}</div>
         <a class="btn" href="${esc(waLink(text))}">Send my order to Urjita on WhatsApp</a>
         <button type="button" class="btn line" data-act="refresh">Check if it is ready</button>
@@ -229,6 +225,7 @@
     store.set('last', { ...store.get('pending', store.get('last', {})) });
     store.set('pending', null);
     cart = {}; store.set('cart', cart);
+    api().then(d => { data = d; }, () => {});          // the quantities left have changed
     go('paid');
   }
   const wait = ms => new Promise(r => setTimeout(r, ms));
@@ -277,7 +274,7 @@
       box.open();
     } catch (e) {
       if (e.status === 409) {                  // a price or stock change: load the new list and show the cart
-        try { data = await api(); } catch (x) { /* keep the old one */ }
+        try { data = await api(); trimCart(); } catch (x) { /* keep the old one */ }
         flash = e.message;
         go(data.taking ? 'cart' : 'closed');
       } else fail('d-err', e.message);
@@ -332,11 +329,7 @@
     $('r-city').textContent = s.city || '';
     document.title = s.name + ' store | Urjita';
     $('test').hidden = !data.test;
-    for (const k of Object.keys(cart)) {      // forget products that no longer exist
-      const [p, o] = k.split(':'), x = data.products.find(v => v.id === p), y = x && x.opts.find(v => v.id === o);
-      if (!y || !canBuy(y)) delete cart[k];
-    }
-    store.set('cart', cart);
+    trimCart();
     const [name] = route();
     const pending = store.get('pending');       // the page was closed or reloaded while paying
     if (pending) {

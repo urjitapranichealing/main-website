@@ -42,6 +42,7 @@
       <a href="/" target="_blank" rel="noopener">View website</a>
       <a href="/retreat" target="_blank" rel="noopener">View retreat store</a>
       <button type="button" class="txt" id="logout">Log out</button>
+      <small>Version 3</small>
     </div>
   </nav>
   <main class="main" id="main" tabindex="-1">
@@ -113,6 +114,8 @@
   </main>
 </div>
 
+<dialog class="sure box" id="sure" role="alertdialog" aria-labelledby="sure-title" aria-describedby="sure-text"><h2 id="sure-title"></h2><p id="sure-text"></p><div class="row"><button type="button" class="btn red" id="sure-yes"></button><button type="button" class="btn g" id="sure-no"></button></div></dialog>
+<div class="ping" id="ping" role="alert" hidden><i></i><div><b id="ping-title"></b><p class="soft" id="ping-text"></p><button type="button" class="txt" id="ping-go"></button><button type="button" class="txt soft" id="ping-close">Close</button></div></div>
 <div class="busy" id="busy" hidden><p id="busy-msg" role="status">Saving…</p></div>
 <div class="toast" id="toast" role="status" hidden></div>
 <script src="/admin.js"></script>

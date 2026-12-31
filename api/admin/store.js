@@ -1,5 +1,6 @@
 // ADMIN: everything about the retreat store. One address, chosen with ?r=
-//   orders    GET list                    POST { id, act }          view / confirm / pack / handover / refund
+//   pulse     GET, ?check=1 also asks Razorpay   the newest payments and whether Razorpay answers
+//   orders    GET list                    POST { id, act, code }    view / confirm / pack / handover / refund
 //   code      GET ?code=1234              the order with this collection code (handover)
 //   csv       GET                         the order list as a spreadsheet (export)
 //   overview  GET
@@ -15,7 +16,7 @@ import { PERMS, startSession } from '../_lib/auth.js';
 import { select, insert, update, remove, upsert, rpc, eq, note } from '../_lib/db.js';
 import { isOwnedImage, removeImage } from '../_lib/store.js';
 import { razorpay, razorpayReady, webhookReady, isLive, syncOrder } from '../_lib/razorpay.js';
-import { CATS, getSettings, getProducts, taking, orderNo } from '../_lib/shop.js';
+import { CATS, getSettings, getProducts, taking, orderNo, sellable, leftOf } from '../_lib/shop.js';
 
 const PAID = ['new', 'confirmed', 'ready', 'collected'];
 const LIST = 'id,status,code,name,phone,email,items,total,via,rzp_payment_id,rzp_refund_id,log,created_at,paid_at';
@@ -25,7 +26,7 @@ function shape(o, user) {
   const full = user.can.view;
   return {
     id: o.id, no: orderNo(o.id), status: o.status, name: o.name,
-    items: o.items.map(({ full: name, qty, price }) => ({ full: name, qty, price })), total: o.total,
+    items: o.items.map(({ full: name, qty, price, short }) => ({ full: name, qty, price, ...(short ? { short } : {}) })), total: o.total,
     at: o.paid_at || o.created_at,
     ...(full ? { phone: o.phone, email: o.email, code: o.code || '', via: o.via, payment: o.rzp_payment_id || '', log: o.log } : {}),
   };
@@ -48,6 +49,24 @@ async function listOrders(extra = '') {
     if (page.length < 1000) break;
   }
   return out;
+}
+
+/** The newest payments, so the admin can show "₹350 received" as soon as one arrives. */
+const PAID_FIELDS = 'id,name,total,via,paid_at';
+const newest = (list, user) => (user.can.view || user.can.payments
+  ? list.filter(o => o.paid_at).sort((a, b) => Date.parse(b.paid_at) - Date.parse(a.paid_at)).slice(0, 10)
+    .map(o => ({ id: o.id, no: orderNo(o.id), name: o.name, total: o.total, via: o.via, at: o.paid_at }))
+  : []);
+
+/** Asks Razorpay a tiny question to see if our keys work. The answer is kept for a moment, so several open admins share it. */
+let health = { at: 0, ok: false, why: '' };
+async function razorpayHealth() {
+  if (!razorpayReady()) return { ok: false, why: 'Add the Razorpay keys in Vercel, then redeploy.' };
+  if (Date.now() - health.at > 4000) {
+    try { await razorpay('GET', '/payments?count=1'); health = { at: Date.now(), ok: true, why: '' }; }
+    catch (e) { health = { at: Date.now(), ok: false, why: e.message }; }
+  }
+  return { ok: health.ok, why: health.why };
 }
 
 async function move(o, from, to, what, user) {
@@ -102,7 +121,7 @@ const csvCell = v => {
 const inIndia = iso => iso ? new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short' }).format(new Date(iso)) : '';
 const STATUS = { unpaid: 'Not paid', new: 'To confirm', confirmed: 'To pack', ready: 'Ready to collect', collected: 'Handed over', refunding: 'Refund in progress', refunded: 'Refunded' };
 
-function cleanProduct(input, id) {
+function cleanProduct(input, id, before) {
   const p = input || {};
   const name = clean(p.name, 100);
   if (!name) throw new HttpError(400, 'Give the product a name.');
@@ -115,10 +134,17 @@ function cleanProduct(input, id) {
     if (price !== null && !(Number.isInteger(price) && price >= 1 && price <= 100000)) {
       throw new HttpError(400, 'Prices must be whole rupees between 1 and 1,00,000. Leave the box empty if there is no price yet.');
     }
+    const none = !o || o.left === null || o.left === undefined || o.left === '';
+    let left = none ? null : Number(o.left);
+    if (left !== null && !(Number.isInteger(left) && left >= 0 && left <= 100000)) throw new HttpError(400, 'Quantities must be whole numbers, such as 20.');
+    if (price !== null && left === null) throw new HttpError(400, 'Add the quantity for every size that has a price.');
+    // Orders paid while the form was open: `was` is the quantity the form started with, so only the change is applied.
+    const now = before && before.opts.find(x => x.id === (o && o.id)), was = o && o.was;
+    if (now && left !== null && leftOf(now) !== null && Number.isInteger(was)) left = Math.max(0, leftOf(now) + left - was);
     let key = clean(o && o.id, 40).replace(/[^a-z0-9-]/gi, '') || crypto.randomBytes(4).toString('hex');
     while (used.has(key)) key = crypto.randomBytes(4).toString('hex');
     used.add(key);
-    return { id: key, label, price, on: !(o && o.on === false) };
+    return { id: key, label, price, on: !(o && o.on === false), left };
   });
   if (!opts.length) throw new HttpError(400, 'Add at least one size or price.');
   if (opts.length > 1 && opts.some(o => !o.label)) throw new HttpError(400, 'Give every size or type a name, such as 50 ml.');
@@ -128,17 +154,24 @@ function cleanProduct(input, id) {
   return { id, name, cat: p.cat, about: clean(p.about, 400), img, shown: p.shown !== false, opts, updated_at: new Date().toISOString() };
 }
 
-async function saveProduct(input, user) {
+/** Saves only if nobody (an order, or another person) changed the product since we read it. */
+const saveIfSame = async (p, patch) => (await update('products', `id=${eq(p.id)}&updated_at=${eq(p.updated_at)}`, { ...patch, updated_at: new Date().toISOString() })).length > 0;
+
+async function saveProduct(input, user, tries = 0) {
   const all = await getProducts();
   const before = input && input.id ? all.find(x => x.id === input.id) : null;
   if (input && input.id && !before) throw new HttpError(404, 'That product no longer exists. Refresh the page.');
   const id = before ? before.id : 'p' + crypto.randomBytes(5).toString('hex');
-  const p = cleanProduct(input, id);
+  const p = cleanProduct(input, id, before);
   const same = all.filter(x => x.cat === p.cat && x.id !== id);
   const at = Math.min(same.length, Math.max(0, (Math.floor(Number(input.position)) || same.length + 1) - 1));
   same.splice(at, 0, { id });
   p.position = at + 1;
-  await upsert('products', p);
+  if (!before) await upsert('products', p);
+  else if (!(await saveIfSame(before, p))) {
+    if (tries < 5) return saveProduct(input, user, tries + 1);
+    throw new HttpError(409, 'This product is changing right now. Please press Save again.');
+  }
   for (let i = 0; i < same.length; i++) {
     const old = all.find(x => x.id === same[i].id);
     if (same[i].id !== id && old.position !== i + 1) await update('products', `id=${eq(old.id)}`, { position: i + 1 });
@@ -149,13 +182,33 @@ async function saveProduct(input, user) {
 }
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/, TIME = /^([01]\d|2[0-3]):[0-5]\d$/;
+const spoken = date => new Date(date + 'T00:00:00Z').toLocaleDateString('en-IN', { day: 'numeric', month: 'long', timeZone: 'UTC' });
+function cleanDays(input) {
+  if (!Array.isArray(input) || !input.length) throw new HttpError(400, 'Add at least one collection date.');
+  if (input.length > 31) throw new HttpError(400, 'Use up to 31 collection dates.');
+  const seen = new Set();
+  const days = input.map(d => {
+    const date = clean(d && d.date, 10);
+    if (!DATE.test(date) || Number.isNaN(Date.parse(date)) || new Date(date).toISOString().slice(0, 10) !== date) throw new HttpError(400, 'Check the collection dates.');
+    if (seen.has(date)) throw new HttpError(400, spoken(date) + ' is in the list twice.');
+    seen.add(date);
+    const slots = (Array.isArray(d.slots) ? d.slots : []).slice(0, 12).map(x => [clean(x && x[0], 5), clean(x && x[1], 5)]);
+    if (slots.some(x => !TIME.test(x[0]) || !TIME.test(x[1]))) throw new HttpError(400, spoken(date) + ': choose both times, or remove the empty one.');
+    if (slots.some(x => x[1] <= x[0])) throw new HttpError(400, spoken(date) + ': the end time must be after the start time.');
+    slots.sort((a, b) => (a[0] < b[0] ? -1 : 1));
+    if (slots.some((x, i) => i > 0 && x[0] < slots[i - 1][1])) throw new HttpError(400, spoken(date) + ': two of the times overlap. Change or remove one.');
+    return { date, slots };
+  }).sort((a, b) => (a.date < b.date ? -1 : 1));
+  if (!days.some(d => d.slots.length)) throw new HttpError(400, 'Add at least one collection time.');
+  return days;
+}
 function cleanSettings(s, now) {
   const out = { ...now, name: clean(s.name, 80), city: clean(s.city, 60), venue: clean(s.venue, 160), note: clean(s.note, 160),
-    first: clean(s.first, 10), last: clean(s.last, 10), from: clean(s.from, 5), until: clean(s.until, 5), closes: clean(s.closes, 16) };
-  if (!out.name) throw new HttpError(400, 'Give the retreat a name.');
-  if (!DATE.test(out.first) || !DATE.test(out.last)) throw new HttpError(400, 'Choose the first and last day.');
-  if (out.last < out.first) throw new HttpError(400, 'The last day cannot be before the first day.');
-  if (!TIME.test(out.from) || !TIME.test(out.until) || out.until <= out.from) throw new HttpError(400, 'Check the collection times.');
+    days: cleanDays(s.days), closes: clean(s.closes, 16) };
+  if (!out.name) throw new HttpError(400, 'Give the event a name.');
+  const open = out.days.filter(d => d.slots.length), all = open.flatMap(d => d.slots);
+  out.first = open[0].date; out.last = open[open.length - 1].date;      // kept so an older page still makes sense
+  out.from = all.map(x => x[0]).sort()[0]; out.until = all.map(x => x[1]).sort().pop();
   if (out.closes && !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(out.closes)) throw new HttpError(400, 'Check the closing date and time.');
   return out;
 }
@@ -192,10 +245,22 @@ async function personToChange(id, user) {
   return p;
 }
 
+/** Quantities only go down by themselves after the version 3 database file was run in Supabase. */
+const stockReady = async () => { const [v] = await select('settings', `id=${eq('version')}`); return Boolean(v && v.data.v >= 3); };
+
 const get = {
+  async pulse(req, user) {
+    need(user, 'view', 'payments');
+    const [paid, rz] = await Promise.all([
+      select('orders', `select=${PAID_FIELDS}&${mode()}&paid_at=not.is.null&order=paid_at.desc&limit=10`),
+      req.query.check && user.can.payments ? razorpayHealth() : null,
+    ]);
+    return { paid: newest(paid, user), ...(rz ? { rz } : {}) };
+  },
   async orders(req, user) {
     need(user, 'view');
-    return { orders: (await listOrders()).map(o => shape(o, user)) };
+    const list = await listOrders();
+    return { orders: list.map(o => shape(o, user)), paid: newest(list, user) };
   },
   async code(req, user) {
     need(user, 'handover');
@@ -213,7 +278,7 @@ const get = {
     return { csv: '\ufeff' + lines.map(l => l.map(csvCell).join(',')).join('\r\n') };
   },
   async overview(req, user) {
-    const [orders, products, s] = await Promise.all([listOrders('&status=neq.unpaid'), getProducts(), getSettings()]);
+    const [orders, products, s, counting] = await Promise.all([listOrders('&status=neq.unpaid'), getProducts(), getSettings(), stockReady()]);
     const n = st => orders.filter(o => o.status === st).length;
     const need2 = {};
     orders.filter(o => o.status === 'new' || o.status === 'confirmed').forEach(o => o.items.forEach(i => { need2[i.full] = (need2[i.full] || 0) + i.qty; }));
@@ -224,13 +289,16 @@ const get = {
       newOrders: user.can.view ? orders.filter(o => o.status === 'new').slice(0, 20).map(o => shape(o, user)) : [],
       prepare: Object.entries(need2).map(([name, qty]) => ({ name, qty })).sort((a, b) => b.qty - a.qty || a.name.localeCompare(b.name)),
       noPrice: sizes.filter(o => o.price === null).length,
-      soldOut: sizes.filter(o => o.price !== null && !o.on).map(o => o.full),
+      noLeft: sizes.filter(o => o.price !== null && leftOf(o) === null).length, counting,
+      soldOut: sizes.filter(o => o.price !== null && !sellable(o)).map(o => o.full),
+      paid: newest(orders, user),
       open: s.open, taking: taking(s), payments: razorpayReady(), test: razorpayReady() && !isLive(),
     };
   },
   async products(req, user) {
     need(user, 'products', 'stock');
-    return { products: await getProducts() };
+    const [products, counting] = await Promise.all([getProducts(), stockReady()]);
+    return { products, counting };
   },
   async settings(req, user) {
     need(user, 'store');
@@ -239,10 +307,11 @@ const get = {
   },
   async payments(req, user) {
     need(user, 'payments');
-    const [hook] = await select('settings', `id=${eq('hook')}`);
+    const [[hook], list] = await Promise.all([select('settings', `id=${eq('hook')}`), listOrders()]);
     return {
+      paid: newest(list, user),
       connected: razorpayReady(), live: isLive(), hookSecret: webhookReady(), lastHook: hook ? hook.data.at : null,
-      orders: (await listOrders()).map(o => ({ id: o.id, no: orderNo(o.id), name: o.name, status: o.status, total: o.total, via: o.via, payment: o.rzp_payment_id || '', at: o.paid_at || o.created_at })),
+      orders: list.map(o => ({ id: o.id, no: orderNo(o.id), name: o.name, ...(user.can.view ? { phone: o.phone } : {}), status: o.status, total: o.total, via: o.via, payment: o.rzp_payment_id || '', at: o.paid_at || o.created_at })),
     };
   },
   async team(req, user) {
@@ -253,13 +322,16 @@ const get = {
 
 const post = {
   async orders(req, user) {
-    const { id, act } = req.body || {};
+    const { id, act, code } = req.body || {};
     const perm = { confirm: 'confirm', pack: 'pack', collect: 'handover', refund: 'refund' }[act];
     if (act === 'check') need(user, 'view', 'payments'); else if (perm) need(user, perm); else throw new HttpError(400, 'Unknown action.');
     const o = await orderById(id);
     let row;
     if (act === 'confirm') row = await move(o, ['new'], 'confirmed', 'Confirmed', user);
     if (act === 'pack') row = await move(o, ['confirmed'], 'ready', 'Packed', user);
+    if (act === 'collect' && (!o.code || clean(code, 8) !== o.code)) {
+      throw new HttpError(400, `This is not the code for ${orderNo(o.id)}. Check the digits with ${o.name.split(' ')[0]}.`);
+    }
     if (act === 'collect') row = await move(o, ['new', 'confirmed', 'ready'], 'collected', 'Handed over', user);
     if (act === 'refund') row = await refund(o, user);
     if (act === 'check') row = await recheck(o, user);
@@ -336,11 +408,15 @@ export default route({
     async products(rq, user) {
       need(user, 'stock', 'products');
       const { id, opt, on } = rq.body || {};
-      const [p] = await select('products', `id=${eq(String(id))}`);
-      const o = p && p.opts.find(x => x.id === opt);
-      if (!o) throw new HttpError(404, 'That product no longer exists. Refresh the page.');
-      o.on = Boolean(on);
-      await update('products', `id=${eq(p.id)}`, { opts: p.opts });
+      let p, o, done = false;
+      for (let i = 0; i < 6 && !done; i++) {
+        [p] = await select('products', `id=${eq(String(id))}`);
+        o = p && p.opts.find(x => x.id === opt);
+        if (!o) throw new HttpError(404, 'That product no longer exists. Refresh the page.');
+        o.on = Boolean(on);
+        done = await saveIfSame(p, { opts: p.opts });
+      }
+      if (!done) throw new HttpError(409, 'This product is changing right now. Please try again.');
       await note(user.name, `marked ${o.label ? p.name + ', ' + o.label : p.name} ${on ? 'on sale' : 'sold out'}`);
       return { products: await getProducts() };
     },

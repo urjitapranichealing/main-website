@@ -8,7 +8,7 @@ import crypto from 'node:crypto';
 import { route, HttpError, clean } from './_lib/http.js';
 import { select, insert, update, remove, eq } from './_lib/db.js';
 import { razorpay, razorpayReady, keyId, isLive, goodPaymentSignature, syncOrder } from './_lib/razorpay.js';
-import { getSettings, getProducts, taking, normalPhone, orderNo, itemName, forCustomer } from './_lib/shop.js';
+import { getSettings, getProducts, schedule, sellable, leftOf, taking, normalPhone, orderNo, itemName, forCustomer } from './_lib/shop.js';
 
 const MAX_QTY = 500;           // customers may order as many as they like; this only stops typing mistakes
 const NOT_FOUND = 'We could not find this order. Check the mobile number and order number, or message us on WhatsApp.';
@@ -16,7 +16,7 @@ const NOT_FOUND = 'We could not find this order. Check the mobile number and ord
 async function catalogue() {
   const [settings, products] = await Promise.all([getSettings(), getProducts()]);
   return {
-    settings: { ...settings, open: undefined },
+    settings: { ...settings, open: undefined, when: schedule(settings) },
     taking: taking(settings) && razorpayReady(),
     test: razorpayReady() && !isLive(),
     products: products.filter(p => p.shown).map(({ id, cat, name, about, img, opts }) => ({ id, cat, name, about, img, opts })),
@@ -49,10 +49,12 @@ const actions = {
       const o = p && p.opts.find(x => x.id === w.opt);
       const qty = Math.floor(Number(w && w.qty));
       if (!(qty >= 1)) continue;
-      if (!o || o.price === null || !o.on) {
+      if (!o || !sellable(o)) {
         throw new HttpError(409, `${p ? (o ? itemName(p, o) : p.name) : 'One product'} is not available any more. Please check your cart.`);
       }
       if (qty > MAX_QTY) throw new HttpError(400, `For more than ${MAX_QTY} of one product, please message us on WhatsApp.`);
+      const same = items.filter(i => i.id === p.id && i.opt === o.id).reduce((t, i) => t + i.qty, 0), left = leftOf(o);
+      if (left !== null && qty + same > left) throw new HttpError(409, `Only ${left} of ${itemName(p, o)} ${left === 1 ? 'is' : 'are'} left. We changed your cart, please check it.`);
       items.push({ id: p.id, opt: o.id, full: itemName(p, o), qty, price: o.price });
     }
     if (!items.length) throw new HttpError(400, 'Your cart is empty.');
