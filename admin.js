@@ -1,57 +1,46 @@
 /* ============================================================
-   URJITA — website manager
-   Talks to /api/admin/*. Plain DOM, no libraries.
+   URJITA: admin
+   Orders, products, retreat settings, payments, team, account.
+   Events and gallery are in admin-content.js.
+   The server checks every permission again; hiding a button here is only for tidiness.
    ============================================================ */
 (function () {
   'use strict';
-
   const $ = id => document.getElementById(id);
-  const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c =>
-    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const money = n => '₹' + Number(n || 0).toLocaleString('en-IN');
+  const view = $('view');
+  let user = null;
 
-  /* ============================================================
-     FEEDBACK
-     ============================================================ */
-  let toastTimer;
+  /* ---------- messages ---------- */
+  let timer;
   function toast(msg, bad) {
     const t = $('toast');
-    t.textContent = msg;
-    t.classList.toggle('bad', !!bad);
-    t.classList.add('show');
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => t.classList.remove('show'), bad ? 5500 : 2600);
+    t.textContent = msg; t.classList.toggle('bad', !!bad); t.hidden = false;
+    clearTimeout(timer); timer = setTimeout(() => { t.hidden = true; }, bad ? 6000 : 3200);
   }
-  function busy(on, msg) {
-    $('busy').hidden = !on;
-    if (msg) $('busy-msg').textContent = msg;
-  }
+  function busy(on, msg) { $('busy').hidden = !on; if (on) $('busy-msg').textContent = msg || 'Saving…'; }
 
-  /* ============================================================
-     SERVER CALLS
-     ============================================================ */
+  /* ---------- talking to the server ---------- */
   async function api(path, method = 'GET', body) {
     const opts = { method, headers: {}, credentials: 'same-origin' };
-    if (body !== undefined) {
-      opts.headers['Content-Type'] = 'application/json';
-      opts.body = JSON.stringify(body);
-    }
+    if (body !== undefined) { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body); }
     let res, data = {};
-    try {
-      res = await fetch(path, opts);
-      data = await res.json().catch(() => ({}));
-    } catch (e) {
-      throw new Error('Could not reach the website. Check your internet connection.');
-    }
-    if (res.status === 401 && path !== '/api/admin/login') {
-      showLogin('Your session ended. Please log in again.');
-      throw new Error('Please log in again.');
-    }
-    if (!res.ok) throw new Error(data.error || 'Something went wrong. Please try again.');
+    try { res = await fetch(path, opts); data = await res.json().catch(() => ({})); }
+    catch (e) { throw new Error('Could not reach the website. Check your internet connection.'); }
+    if (res.status === 401 && path !== '/api/admin/login') { showLogin('Your session ended. Please log in again.'); throw new Error('Please log in again.'); }
+    if (!res.ok) throw Object.assign(new Error(data.error || 'Something went wrong. Please try again.'), { status: res.status });
     return data;
   }
+  const S = (r, q = '') => '/api/admin/store?r=' + r + q;
+  /** Runs one action: shows "Saving…", then a message, or the reason it failed. */
+  async function run(msg, fn) {
+    busy(true, msg);
+    try { return await fn(); } catch (e) { if (user) toast(e.message, true); return null; } finally { busy(false); }
+  }
 
-  /** Upload a prepared photo, reporting progress (0..1). Resolves with its URL. */
-  function uploadWithProgress(dataUrl, folder, onProgress) {
+  /* ---------- photos ---------- */
+  function upload(dataUrl, folder, onProgress) {
     let xhr;
     const promise = new Promise((resolve, reject) => {
       xhr = new XMLHttpRequest();
@@ -63,8 +52,7 @@
         try { data = JSON.parse(xhr.responseText || '{}'); } catch (e) { /* ignore */ }
         if (xhr.status === 401) { showLogin('Your session ended. Please log in again.'); reject(new Error('Please log in again.')); return; }
         if (xhr.status < 200 || xhr.status >= 300 || !data.url) { reject(new Error(data.error || 'Upload failed. Please try again.')); return; }
-        onProgress(1);
-        resolve(data.url);
+        onProgress(1); resolve(data.url);
       };
       xhr.onerror = () => reject(new Error('Upload failed. Check your internet connection.'));
       xhr.onabort = () => reject(new Error('cancelled'));
@@ -73,753 +61,464 @@
     promise.abort = () => xhr && xhr.abort();
     return promise;
   }
-
-  /** Remove an uploaded photo that was never saved. Safe: the server keeps anything in use. */
-  function discardUpload(url) {
-    if (!url) return;
-    api('/api/admin/upload?url=' + encodeURIComponent(url), 'DELETE').catch(() => {});
-  }
-
-  /** Shrink a phone photo before upload (keeps uploads fast on mobile data). */
+  const discard = url => { if (url) api('/api/admin/upload?url=' + encodeURIComponent(url), 'DELETE').catch(() => {}); };
   function shrink(file, max = 1600, quality = 0.82) {
     return new Promise((resolve, reject) => {
       if (!file || !/^image\//.test(file.type)) { reject(new Error('Please choose a photo (JPG or PNG).')); return; }
-      const url = URL.createObjectURL(file);
-      const img = new Image();
+      const url = URL.createObjectURL(file), img = new Image();
       img.onload = () => {
-        const scale = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
-        const c = document.createElement('canvas');
-        c.width = Math.round(img.naturalWidth * scale);
-        c.height = Math.round(img.naturalHeight * scale);
-        const ctx = c.getContext('2d');
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, c.width, c.height);
-        ctx.drawImage(img, 0, 0, c.width, c.height);
-        URL.revokeObjectURL(url);
-        resolve(c.toDataURL('image/jpeg', quality));
+        const k = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight)), c = document.createElement('canvas');
+        c.width = Math.round(img.naturalWidth * k); c.height = Math.round(img.naturalHeight * k);
+        const x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height); x.drawImage(img, 0, 0, c.width, c.height);
+        URL.revokeObjectURL(url); resolve(c.toDataURL('image/jpeg', quality));
       };
       img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('This photo format is not supported. Please use a JPG or PNG.')); };
       img.src = url;
     });
   }
 
-  /* ============================================================
-     LOGIN
-     ============================================================ */
-  function showLogin(msg) {
-    $('app').hidden = true;
-    $('login-screen').hidden = false;
-    $('login-msg').textContent = msg || '';
-    setTimeout(() => $('pw').focus(), 50);
-  }
-  function showApp() {
-    $('login-screen').hidden = true;
-    $('app').hidden = false;
-    loadEvents();
-    loadGallery();
-  }
+  /* ---------- words ---------- */
+  const STATUS = { new: 'To confirm', confirmed: 'To pack', ready: 'Ready to collect', collected: 'Handed over', refunding: 'Refund in progress', refunded: 'Refunded', unpaid: 'Not paid' };
+  const CATS = [['salts', 'Bath salts'], ['aura', 'Aura sprays'], ['vastu', 'Vastu sprays'], ['crystal', 'Crystal sprays'], ['oils', 'Essential oils']];
+  const PERMS = [['view', 'See orders and customer mobile numbers'], ['confirm', 'Confirm orders'], ['pack', 'Mark orders packed'], ['handover', 'Hand over orders at the stall'], ['stock', 'Mark products sold out or back on sale'], ['products', 'Add or edit products and prices'], ['events', 'Edit events and the photo gallery'], ['store', 'Open or close the store'], ['payments', 'See payments and sales'], ['export', 'Download the order list']];
+  const pill = s => `<span class="pill st-${s}">${STATUS[s] || s}</span>`;
+  const when = iso => iso ? new Date(iso).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit', timeZone: 'Asia/Kolkata' }) : '';
+  const itemsText = o => o.items.map(i => `${i.full} × ${i.qty}`).join('; ');
+  const phone = p => (/^91\d{10}$/.test(p) ? '+91 ' + p.slice(2, 7) + ' ' + p.slice(7) : '+' + p);
+  const sw = (on, label, attrs) => `<button type="button" class="sw" role="switch" aria-checked="${!!on}" aria-label="${esc(label)}" ${attrs}></button>`;
+  const chip = (on, label, attrs) => `<button type="button" class="chip" aria-pressed="${!!on}" ${attrs}>${label}</button>`;
+  const hour = t => { const [h, m] = t.split(':').map(Number); return ((h % 12) || 12) + (m ? ':' + String(m).padStart(2, '0') : '') + (h < 12 ? ' am' : ' pm'); };
 
+  /* ---------- log in, log out ---------- */
+  function showLogin(msg) {
+    user = null; stopRefresh();
+    $('shell').hidden = true; $('login').hidden = false; view.innerHTML = '';
+    $('l-msg').textContent = msg || ''; $('l-msg').hidden = !msg;
+  }
+  async function enter(u) {
+    user = u;
+    $('login').hidden = true; $('shell').hidden = false;
+    $('who').textContent = `${u.name}, ${u.role}`;
+    window.dispatchEvent(new Event('urjita-login'));
+    draw(true);
+  }
   $('login-form').addEventListener('submit', async e => {
     e.preventDefault();
-    $('login-msg').textContent = '';
-    const btn = e.target.querySelector('button');
-    btn.disabled = true;
+    const btn = e.target.querySelector('[type=submit]');
+    $('l-msg').hidden = true; btn.disabled = true;
     try {
-      await api('/api/admin/login', 'POST', { password: $('pw').value });
-      $('pw').value = '';
-      showApp();
-    } catch (err) {
-      $('login-msg').textContent = err.message;
-    } finally {
-      btn.disabled = false;
-    }
+      await api('/api/admin/login', 'POST', { email: $('l-email').value, password: $('l-pass').value });
+      const s = await api('/api/admin/session');
+      if (!s.loggedIn) throw new Error('Your browser did not keep the login. Please allow cookies for this website.');
+      $('l-pass').value = '';
+      enter(s.user);
+    } catch (err) { $('l-msg').textContent = err.message; $('l-msg').hidden = false; } finally { btn.disabled = false; }
   });
-
+  $('l-show').addEventListener('change', e => { $('l-pass').type = e.target.checked ? 'text' : 'password'; });
+  $('l-forgot').addEventListener('click', () => { $('l-help').hidden = !$('l-help').hidden; });
   $('logout').addEventListener('click', async () => {
-    if (hasUnsaved() && !confirm('Some photos or captions are not saved yet. Log out anyway?')) return;
+    if (window.UrjitaUnsaved && window.UrjitaUnsaved() && !confirm('Some photos or captions are not saved yet. Log out anyway?')) return;
     try { await api('/api/admin/logout', 'POST', {}); } catch (e) { /* ignore */ }
     showLogin('You have logged out.');
   });
 
-  document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => {
-    document.querySelectorAll('.tab').forEach(x => x.classList.toggle('on', x === t));
-    $('tab-events').hidden = t.dataset.tab !== 'events';
-    $('tab-gallery').hidden = t.dataset.tab !== 'gallery';
-  }));
-
-  /* ============================================================
-     DATES, TIMES, REPEATS
-     ============================================================ */
-  const WD_LONG = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
-  const WD_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-  const ORD = ['first', 'second', 'third', 'fourth', 'last'];
-
-  const todayISO = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
-  const parseISO = iso => new Date(iso + 'T00:00:00Z');
-
-  function niceDate(iso, withDay = true) {
-    if (!iso) return '';
-    return parseISO(iso).toLocaleDateString('en-IN', {
-      weekday: withDay ? 'short' : undefined, day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC',
-    });
+  /* ---------- moving around ---------- */
+  let toConfirm = 0;
+  function menu(now) {
+    const c = user.can;
+    const on = { order: 'orders', product: 'products' }[now] || now;
+    $('nav').innerHTML = [['overview', 'Overview', true], ['orders', 'Orders', c.view, toConfirm], ['handover', 'Hand over', c.handover], ['products', 'Products', c.products || c.stock], ['retreat', 'Retreat settings', c.store], ['payments', 'Payments', c.payments], ['events', 'Events', c.events], ['gallery', 'Gallery', c.events], ['team', 'Team and access', c.team]]
+      .filter(n => n[2]).map(([id, label, , n]) => `<button type="button" data-go="${id}"${on === id ? ' aria-current="page"' : ''}><span>${label}</span>${n ? `<i>${n}</i>` : ''}</button>`).join('');
   }
-  function timeLabel(hhmm) {
-    const [h, m] = hhmm.split(':').map(Number);
-    return `${(h % 12) || 12}:${String(m).padStart(2, '0')} ${h < 12 ? 'am' : 'pm'}`;
+  const go = to => { if (location.hash.slice(1) === to) draw(true); else location.hash = to; };
+  let ticket = 0;
+  async function draw(moved) {
+    if (!user) return;
+    stopRefresh();
+    let [name, arg] = decodeURIComponent(location.hash.slice(1)).split('/');
+    if (!Object.hasOwn(pages, name) && !['events', 'gallery'].includes(name)) name = 'overview';
+    const allowed = { orders: user.can.view, order: user.can.view, handover: user.can.handover, products: user.can.products || user.can.stock, product: user.can.products, retreat: user.can.store, payments: user.can.payments, events: user.can.events, gallery: user.can.events, team: user.can.team }[name];
+    if (allowed === false) name = 'overview';
+    menu(name);
+    const mine = ++ticket;
+    $('tab-events').hidden = name !== 'events'; $('tab-gallery').hidden = name !== 'gallery';
+    view.hidden = name === 'events' || name === 'gallery';
+    if (moved) { window.scrollTo(0, 0); $('main').focus({ preventScroll: true }); }
+    if (view.hidden) { view.innerHTML = ''; return; }
+    if (moved) view.innerHTML = '<p class="soft">Loading…</p>';
+    try {
+      const html = await pages[name](arg);
+      if (mine !== ticket || !user || html == null) return;
+      view.innerHTML = html;
+      if (after[name]) after[name](arg);
+    } catch (e) { if (mine === ticket && user) view.innerHTML = `<p class="note bad" role="alert">${esc(e.message)}</p>`; }
   }
-  const ordinal = d => d + ((d % 10 === 1 && d !== 11) ? 'st' : (d % 10 === 2 && d !== 12) ? 'nd' : (d % 10 === 3 && d !== 13) ? 'rd' : 'th');
-  const nthOf = iso => Math.min(5, Math.ceil(parseISO(iso).getUTCDate() / 7));
+  window.addEventListener('hashchange', () => draw(true));
 
-  // quarter-hour lists, so the time can only be picked, never typed
-  function fillTimes(sel, placeholder) {
-    let html = `<option value="">${placeholder}</option>`;
-    for (let h = 0; h < 24; h++) {
-      for (const m of [0, 15, 30, 45]) {
-        const v = String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0');
-        html += `<option value="${v}">${timeLabel(v)}</option>`;
+  /* new orders show up by themselves every 30 seconds */
+  let refreshTimer = null;
+  function stopRefresh() { clearInterval(refreshTimer); refreshTimer = null; }
+  function keepFresh(load) {
+    stopRefresh();
+    refreshTimer = setInterval(async () => {
+      if (document.hidden || !$('busy').hidden || (document.activeElement && document.activeElement.matches('main input, main textarea'))) return;
+      try { await load(); } catch (e) { /* try again next time */ }
+    }, 30000);
+  }
+
+  /* ============================================================ PAGES */
+  let orders = [], products = [], settings = null, teamData = null, whoId = null, draft = null, draftPhoto = null;
+  let filter = 'all', query = '', pcat = 'all', ask = '';
+  const count = () => { toConfirm = orders.filter(o => o.status === 'new').length; };
+  async function loadOrders() { orders = (await api(S('orders'))).orders; count(); }
+
+  function ordersTable() {
+    const q = query.trim().toLowerCase(), qd = q.replace(/\D/g, '');
+    const rows = orders.filter(o => (filter === 'all' ? o.status !== 'unpaid' : o.status === filter)
+      && (!q || o.name.toLowerCase().includes(q) || o.no.toLowerCase().includes(q) || (qd.length > 2 && (o.phone.includes(qd) || String(o.id).includes(qd)))));
+    if (!rows.length) return `<p class="pad soft">${orders.length ? 'No orders match. Clear the search or choose All.' : 'No orders yet. New orders show up here by themselves.'}</p>`;
+    return `<table><thead><tr><th scope="col" style="width:11%">Order</th><th scope="col" style="width:17%">Name</th><th scope="col" style="width:34%">Items</th><th scope="col" class="num" style="width:11%">Total</th><th scope="col" style="width:13%">Ordered</th><th scope="col" style="width:14%">Status</th></tr></thead><tbody>${rows.slice(0, 500).map(o => `<tr><td><button type="button" class="txt" data-go="order/${o.id}">${o.no}</button></td><td data-l="Name">${esc(o.name)}</td><td data-l="Items">${esc(itemsText(o))}</td><td data-l="Total" class="num">${money(o.total)}</td><td data-l="Ordered">${when(o.at)}</td><td data-l="Status">${pill(o.status)}</td></tr>`).join('')}</tbody></table>${rows.length > 500 ? '<p class="pad soft">Showing the newest 500. Search to find older ones.</p>' : ''}`;
+  }
+
+  /** The WhatsApp message that fits where the order is now. */
+  function message(o) {
+    const first = o.name.split(' ')[0], s = settings || {};
+    const dates = s.first && s.last ? (s.first.slice(0, 7) === s.last.slice(0, 7) ? `${Number(s.first.slice(8))} to ${short(s.last)}` : `${short(s.first)} to ${short(s.last)}`) : 'the retreat';
+    const hours = s.from ? `${hour(s.from)} to ${hour(s.until)}` : 'any time';
+    return {
+      new: `Hello ${first}, thank you for your order ${o.no}. We have received your payment of ${money(o.total)} and will confirm it soon.\nUrjita`,
+      confirmed: `Hello ${first}, your order ${o.no} is confirmed.\nCollect it at the Urjita stall, ${s.venue || 'at the retreat'}, ${dates}, ${hours}.\nYour collection code is ${o.code}.\nUrjita`,
+      ready: `Hello ${first}, your order ${o.no} is packed and ready at the Urjita stall, ${s.venue || 'at the retreat'}.\nShow the code ${o.code} any time from ${hours}.\nUrjita`,
+      collected: `Hello ${first}, thank you for collecting your order ${o.no}. We hope you enjoy it.\nUrjita`,
+      refunded: `Hello ${first}, we have refunded ${money(o.total)} for order ${o.no} to the account you paid from.\nUrjita`,
+      unpaid: `Hello ${first}, your payment for order ${o.no} did not go through. You can order again here: ${location.origin}/retreat\nUrjita`,
+    }[o.status] || '';
+  }
+  const short = iso => new Date(iso + 'T00:00:00Z').toLocaleDateString('en-IN', { day: 'numeric', month: 'long', timeZone: 'UTC' });
+  const itemBox = o => `<section class="box pad"><h2>Items</h2>${o.items.map(i => `<div class="ln"><span>${esc(i.full)} × ${i.qty}</span><span>${money(i.qty * i.price)}</span></div>`).join('')}<div class="ln"><b>Total</b><b>${money(o.total)}</b></div></section>`;
+
+  const pages = {
+    async overview() {
+      const d = await api(S('overview'));
+      toConfirm = d.counts.new; menu('overview');
+      keepFresh(() => draw());
+      const c = user.can, warn = [];
+      if (!d.payments) warn.push('Razorpay is not connected yet, so nobody can order. Add the Razorpay keys in Vercel.');
+      else if (d.test) warn.push('Razorpay is in test mode. Orders here are only for trying things out.');
+      const look = [d.noPrice ? `<div class="ln"><span>${d.noPrice} size${d.noPrice > 1 ? 's have' : ' has'} no price yet</span>${c.products ? '<button type="button" class="txt" data-act="missing">Add prices</button>' : ''}</div>` : '', ...d.soldOut.map(x => `<div class="ln"><span>${esc(x)}</span><b style="color:var(--warn)">Sold out</b></div>`)].join('');
+      return `<div class="stack" style="gap:24px"><div class="head"><h1>Overview</h1>${c.handover ? '<button type="button" class="btn" data-go="handover">Hand over with a code</button>' : ''}</div>
+        ${warn.map(w => `<p class="note warn">${w}</p>`).join('')}
+        <div class="box stats"><div><strong>${d.counts.new}</strong>to confirm</div><div><strong>${d.counts.confirmed}</strong>to pack</div><div><strong>${d.counts.ready}</strong>ready to collect</div>${d.sales === null ? '' : `<div><strong>${money(d.sales)}</strong>sales so far</div>`}</div>
+        <div class="cols"><div class="a stack">${c.view ? `<section class="box pad"><div class="head"><h2>New orders to confirm</h2><button type="button" class="txt" data-go="orders">All orders</button></div>${d.newOrders.map(o => `<div class="ln" style="flex-wrap:wrap"><div style="flex:1 1 260px"><button type="button" class="txt" style="min-height:0" data-go="order/${o.id}">${esc(o.name)}</button><div class="soft">${o.no}, ${esc(itemsText(o))}</div></div>${c.confirm ? `<button type="button" class="btn g" data-order="${o.id}" data-do="confirm">Confirm order</button>` : ''}</div>`).join('') || '<p class="soft">Every paid order is confirmed.</p>'}</section>` : ''}
+          <section class="box pad"><h2>What to prepare</h2><p class="soft" style="margin-bottom:8px">Everything ordered and not packed yet</p>${d.prepare.map(x => `<div class="ln"><span>${esc(x.name)}</span><b>${x.qty}</b></div>`).join('') || '<div class="ln soft">Nothing is waiting.</div>'}</section></div>
+        <div class="b stack">${c.store ? `<section class="box pad"><h2>Retreat store</h2><div class="ln" style="border:0">${storeWords(d.open, d.taking)}${sw(d.open, 'Store open', 'data-act="store"')}</div></section>` : ''}
+          ${c.products || c.stock ? `<section class="box pad"><h2>Products to look at</h2>${look || '<p class="soft">Everything has a price and is on sale.</p>'}</section>` : ''}</div></div></div>`;
+    },
+
+    async orders() {
+      await loadOrders(); menu('orders');
+      keepFresh(async () => { await loadOrders(); menu('orders'); $('o-table').innerHTML = ordersTable(); });
+      return `<div class="stack"><div class="head"><h1>Orders</h1>${user.can.export ? '<button type="button" class="btn g" data-act="csv">Download for Excel</button>' : ''}</div>
+        <div class="row"><input type="search" id="o-search" aria-label="Search orders" placeholder="Name, mobile or order number" value="${esc(query)}" style="flex:1 1 260px;max-width:360px">${[['all', 'All'], ['new', 'To confirm'], ['confirmed', 'To pack'], ['ready', 'Ready to collect'], ['collected', 'Handed over'], ['refunded', 'Refunded'], ['unpaid', 'Not paid']].map(([id, t]) => chip(filter === id, t, `data-filter="${id}"`)).join('')}</div>
+        <div class="box wrap" id="o-table">${ordersTable()}</div></div>`;
+    },
+
+    async order(id) {
+      await Promise.all([loadOrders(), settings ? null : api('/api/retreat').then(x => { settings = x.settings; })]);
+      const o = orders.find(x => x.id === Number(id));
+      menu('order');
+      if (!o) return '<div class="stack"><div><button type="button" class="txt" data-go="orders">← Orders</button></div><p>This order is not on the list.</p></div>';
+      const c = user.can, paid = ['new', 'confirmed', 'ready', 'collected'].includes(o.status);
+      const steps = [];
+      if (o.status === 'new' && c.confirm) steps.push(`<button type="button" class="btn" data-order="${o.id}" data-do="confirm">Confirm order</button>`);
+      if (o.status === 'confirmed' && c.pack) steps.push(`<button type="button" class="btn" data-order="${o.id}" data-do="pack">Mark packed</button>`);
+      if (o.status === 'ready' && c.handover) steps.push(`<button type="button" class="btn" data-order="${o.id}" data-do="collect">Mark handed over</button>`);
+      if (['unpaid', 'refunding'].includes(o.status)) steps.push(`<p class="soft">${o.status === 'unpaid' ? 'No money has arrived for this order.' : 'We are not sure yet if Razorpay sent the money back.'}</p><button type="button" class="btn g" data-order="${o.id}" data-do="check">Check with Razorpay</button>`);
+      if (['collected', 'refunded'].includes(o.status)) steps.push('<p class="soft">Nothing left to do on this order.</p>');
+      if (paid && c.refund) steps.push(ask === 'refund' + o.id
+        ? `<div class="ask"><span>Refund ${money(o.total)} to ${esc(o.name)}? Razorpay sends it back to the account they paid from. This cannot be undone.</span><div class="row"><button type="button" class="btn red" data-order="${o.id}" data-do="refund">Refund ${money(o.total)}</button><button type="button" class="btn g" data-ask="">Keep order</button></div></div>`
+        : `<button type="button" class="btn g" style="color:var(--bad)" data-ask="refund${o.id}">Refund</button>`);
+      if (paid && !c.refund) steps.push('<p class="soft">Only the owner can refund this order.</p>');
+      const msg = message(o);
+      return `<div class="stack"><div><button type="button" class="txt" data-go="orders">← Orders</button></div>
+        <div class="row"><h1>${o.no}, ${esc(o.name)}</h1>${pill(o.status)}</div>
+        <div class="cols"><div class="a stack">${itemBox(o)}<section class="box pad hist"><h2>What has happened</h2>${o.log.map(l => `<div class="ln"><span class="when">${when(l.at)}</span><span>${esc(l.what)}</span></div>`).join('') || '<p class="soft">Waiting for payment.</p>'}</section></div>
+        <div class="b stack"><section class="box pad stack s"><h2>Next step</h2>${steps.join('') || '<p class="soft">Waiting for the next person.</p>'}</section>
+        ${msg ? `<section class="box pad stack s"><h2>Message ${esc(o.name.split(' ')[0])}</h2><textarea class="msg" id="wa-text" rows="6" aria-label="Message">${esc(msg)}</textarea><small>You can change the words before sending.</small><a class="btn wa" id="wa-go" data-phone="${esc(o.phone)}" target="_blank" rel="noopener" href="#">Open WhatsApp with this message</a></section>` : ''}
+        <section class="box pad stack s" style="gap:6px"><h2>Customer and payment</h2><a href="tel:+${esc(o.phone)}">${esc(phone(o.phone))}</a>${o.email ? `<span>${esc(o.email)}</span>` : ''}<span class="soft">${o.code ? 'Collection code ' + esc(o.code) : 'No collection code, as it is not paid'}</span><span class="soft">${o.payment ? `Paid by ${esc(o.via)}, ${esc(o.payment)}` : 'No payment received'}</span></section></div></div></div>`;
+    },
+
+    async handover() {
+      return `<div class="desk stack"><h1>Hand over an order</h1><label class="lb">Collection code<input type="text" id="h-code" inputmode="numeric" autocomplete="off" maxlength="6"><small>Ask for the 4 digits on their phone.</small></label><div id="h-out"></div></div>`;
+    },
+
+    async products() {
+      products = (await api(S('products'))).products;
+      const all = products.flatMap(p => p.opts.map(o => ({ p, o })));
+      const missing = all.filter(x => x.o.price === null).length;
+      if (pcat === 'missing' && !missing) pcat = 'all';
+      const rows = all.filter(x => pcat === 'all' || (pcat === 'missing' ? x.o.price === null : x.p.cat === pcat)).sort((a, b) => CATS.findIndex(c => c[0] === a.p.cat) - CATS.findIndex(c => c[0] === b.p.cat));
+      const edit = user.can.products;
+      return `<div class="stack"><div class="head"><h1>Products</h1>${edit ? '<button type="button" class="btn" data-go="product/new">Add a product</button>' : ''}</div>
+        <div class="row" role="group" aria-label="Product types">${[['all', 'All'], ...CATS, ...(missing ? [['missing', `Needs a price (${missing})`]] : [])].map(([id, t]) => chip(pcat === id, t, `data-pcat="${id}"`)).join('')}</div>
+        <div class="box wrap">${rows.length ? `<table><thead><tr><th scope="col" style="width:40%">Product</th><th scope="col" style="width:18%">Size or type</th><th scope="col" class="num" style="width:14%">Price</th><th scope="col" style="width:18%">On sale</th><th scope="col" style="width:10%"></th></tr></thead><tbody>${rows.map(({ p, o }) => {
+          const full = o.label ? p.name + ', ' + o.label : p.name;
+          return `<tr><td><div class="th">${p.img ? `<img src="${esc(p.img)}" alt="" loading="lazy">` : ''}<span>${esc(p.name)}${p.shown ? '' : '<br><small>Hidden from the store</small>'}</span></div></td><td data-l="Size or type">${esc(o.label) || '–'}</td><td data-l="Price" class="num">${o.price === null ? (edit ? `<button type="button" class="txt" data-go="product/${esc(p.id)}">Add price</button>` : 'Not set') : money(o.price)}</td><td data-l="On sale">${o.price === null ? '<span class="soft">Coming soon</span>' : `<div class="row" style="flex-wrap:nowrap">${sw(o.on, full + ' on sale', `data-sale="${esc(p.id)}" data-opt="${esc(o.id)}"`)}<span style="color:var(--${o.on ? 'ok' : 'warn'})">${o.on ? 'On sale' : 'Sold out'}</span></div>`}</td><td>${edit ? `<button type="button" class="btn g" data-go="product/${esc(p.id)}">Edit</button>` : ''}</td></tr>`;
+        }).join('')}</tbody></table>` : '<p class="pad soft">Nothing here.</p>'}</div>
+        <p class="soft">People can order as many as they want. Switch a product off if you run out, and the store shows "Sold out". A size without a price shows as "Price coming soon".</p></div>`;
+    },
+
+    async product(id) {
+      if (!draft || draft.key !== id) {
+        products = (await api(S('products'))).products;
+        const p = products.find(x => x.id === id);
+        if (id !== 'new' && !p) return '<p>This product no longer exists.</p>';
+        draft = p ? { ...structuredClone(p), key: id } : { key: 'new', cat: 'salts', name: '', about: '', img: '', shown: true, position: '', opts: [{ label: '', price: null, on: true }] };
+        draftPhoto = { original: draft.img, job: null, state: '' };
       }
-    }
-    sel.innerHTML = html;
-  }
-  fillTimes($('e-start'), 'Choose time');
-  fillTimes($('e-end'), 'Choose time');
+      const d = draft, first = d.opts.find(o => o.price !== null && o.price !== '');
+      return `<div class="stack"><div><button type="button" class="txt" data-go="products">← Products</button></div><h1>${id === 'new' ? 'Add a product' : 'Edit ' + esc((products.find(x => x.id === id) || d).name)}</h1>
+        <div class="cols"><form class="box pad2 stack a" id="p-form" novalidate>
+          <div class="row w"><label class="lb" style="flex-grow:2">Name<input type="text" data-p="name" maxlength="100" value="${esc(d.name)}"></label><label class="lb">Category<select data-p="cat">${CATS.map(([v, t]) => `<option value="${v}"${d.cat === v ? ' selected' : ''}>${t}</option>`).join('')}</select></label></div>
+          <div class="stack s"><b>Sizes or types</b>${d.opts.map((o, i) => `<div class="opt${o.price === null || o.price === '' ? ' no' : ''}"><label class="lb">Size or type<input type="text" data-o="label" data-i="${i}" maxlength="60" placeholder="Leave empty if not needed" value="${esc(o.label)}"></label><label class="lb">Price in rupees<input type="text" inputmode="numeric" data-o="price" data-i="${i}" placeholder="Not set yet" value="${o.price === null ? '' : esc(o.price)}"></label><label class="tick"><input type="checkbox" data-o="on" data-i="${i}"${o.on ? ' checked' : ''}>On sale</label>${d.opts.length > 1 ? `<button type="button" class="txt" data-act="opt-remove" data-i="${i}">Remove</button>` : ''}</div>`).join('')}<div><button type="button" class="btn g" data-act="opt-add">Add a size or type</button></div></div>
+          <label class="lb">Short description<textarea data-p="about" rows="2" maxlength="400">${esc(d.about)}</textarea></label>
+          <div class="lb">Photo<div class="row">${d.img ? `<img class="shot" src="${esc(d.img)}" alt="">` : '<div class="shot"></div>'}<label class="btn g" for="p-photo">Choose photo</label><input type="file" id="p-photo" accept="image/*" hidden></div><small>Tall photos look best. 1200 × 1500 pixels.</small><span class="state" id="p-state">${esc(draftPhoto.state)}</span></div>
+          <label class="tick"><input type="checkbox" data-p="shown"${d.shown ? ' checked' : ''}>Show this product in the retreat store</label>
+          <label class="lb" style="max-width:260px">Position in its category<input type="text" inputmode="numeric" data-p="position" placeholder="Last" value="${esc(d.position)}"><small>1 shows first.</small></label>
+          <div class="row"><button type="submit" class="btn">Save product</button><button type="button" class="btn g" data-go="products">Cancel</button>${id !== 'new' && ask !== 'product' ? '<button type="button" class="txt red right" data-ask="product">Delete product</button>' : ''}</div>
+          ${ask === 'product' ? `<div class="ask"><span>Delete ${esc(d.name)}? This cannot be undone. Old orders keep its name and price. To take it off the store for now, untick "Show this product" instead.</span><div class="row"><button type="button" class="btn red" data-act="product-delete">Delete product</button><button type="button" class="btn g" data-ask="">Keep it</button></div></div>` : ''}</form>
+        <div class="pv-card stack s"><b>How customers see it</b><div class="box" style="overflow:hidden">${d.img ? `<img src="${esc(d.img)}" alt="">` : ''}<div style="padding:14px"><b id="pv-name">${esc(d.name) || 'Product name'}</b><div style="font:400 20px Fraunces,serif" id="pv-price">${first ? money(first.price) : 'Price coming soon'}</div></div></div></div></div></div>`;
+    },
 
-  $('r-interval').innerHTML = Array.from({ length: 12 }, (_, i) => `<option value="${i + 1}">${i + 1}</option>`).join('');
-  $('r-count').innerHTML = Array.from({ length: 59 }, (_, i) => `<option value="${i + 2}">${i + 2}</option>`).join('');
-  $('r-count').value = '4';
+    async retreat() {
+      const d = await api(S('settings')); settings = d.settings;
+      const s = d.settings, link = 'urjitapranichealing.com/retreat';
+      const times = v => { let h = ''; for (let i = 10; i <= 47; i++) { const t = String(Math.floor(i / 2)).padStart(2, '0') + (i % 2 ? ':30' : ':00'); h += `<option value="${t}"${t === v ? ' selected' : ''}>${hour(t)}</option>`; } return h; };
+      return `<div class="stack"><h1>Retreat settings</h1><div class="cols"><form class="box pad2 stack a" id="r-form" novalidate>
+        <div class="ln" style="border:0;padding:0"><div>${storeWords(s.open, d.taking)}<br><small>When closed, people see the "orders are closed" screen.</small></div>${sw(s.open, 'Store open', 'data-act="store"')}</div>
+        <div class="row w"><label class="lb">Name shown to customers<input type="text" name="name" maxlength="80" value="${esc(s.name)}"></label><label class="lb">City<input type="text" name="city" maxlength="60" value="${esc(s.city)}"></label></div>
+        <div class="row w"><label class="lb">First day<input type="date" name="first" value="${esc(s.first)}"></label><label class="lb">Last day<input type="date" name="last" value="${esc(s.last)}"></label></div>
+        <label class="lb">Venue<input type="text" name="venue" maxlength="160" value="${esc(s.venue)}"></label>
+        <div class="row w"><label class="lb">Collection from<select name="from">${times(s.from)}</select></label><label class="lb">Collection until<select name="until">${times(s.until)}</select></label></div>
+        <label class="lb">Collection note<input type="text" name="note" maxlength="160" value="${esc(s.note)}"></label>
+        <label class="lb">Stop taking orders by itself on<input type="datetime-local" name="closes" value="${esc(s.closes)}"><small>Indian time. Pre-orders and orders during the retreat both work until then.</small></label>
+        <div><button type="submit" class="btn">Save settings</button></div></form>
+        <section class="box pad2 stack s b"><h2>Share the store</h2><img src="/images/retreat/retreat-qr.png" alt="QR code for ${link}" width="210" height="210"><span>${link}</span><div class="row"><button type="button" class="btn g" data-act="copy">Copy link</button><a class="btn g" href="/images/retreat/retreat-qr.png" download="urjita-retreat-qr.png">Download QR code</a></div><small>Print the code for the stall, or send the link in the retreat's WhatsApp group. The public website does not link here.</small></section></div></div>`;
+    },
 
-  // Monday-first chips; values are 0 = Sunday ... 6 = Saturday
-  $('r-days').innerHTML = [1, 2, 3, 4, 5, 6, 0]
-    .map(d => `<button type="button" class="chip" data-d="${d}">${WD_SHORT[d]}</button>`).join('');
+    async payments() {
+      const d = await api(S('payments'));
+      const row = d.orders.map(o => `<tr><td><button type="button" class="txt" data-go="order/${o.id}">${o.no}</button></td><td data-l="Name">${esc(o.name)}</td><td data-l="Payment ID" style="overflow-wrap:anywhere">${esc(o.payment) || 'None'}</td><td data-l="Paid by">${esc(o.via) || '–'}</td><td data-l="Amount" class="num">${money(o.total)}</td><td data-l="Status">${o.status === 'unpaid' ? `<button type="button" class="txt" data-order="${o.id}" data-do="check">Not paid. Check again</button>` : `<b style="color:var(--${o.status.startsWith('refund') ? 'soft' : 'ok'})">${o.status.startsWith('refund') ? STATUS[o.status] : 'Received'}</b>`}</td></tr>`).join('');
+      const good = (ok, a, b, small) => `<div style="flex:1 1 220px"><b style="color:var(--${ok ? 'ok' : 'bad'})">${ok ? a : b}</b><br><small>${small}</small></div>`;
+      return `<div class="stack"><h1>Payments</h1><section class="box pad row" style="gap:16px 40px;align-items:flex-start">
+        ${good(d.connected, 'Razorpay is connected', 'Razorpay is not connected', d.connected ? 'Keys are kept on the server, never shown here' : 'Add the keys in Vercel, then redeploy')}
+        ${d.connected ? `<div style="flex:1 1 220px"><b>${d.live ? 'Live mode' : 'Test mode'}</b><br><small>${d.live ? 'Real money. Test orders are hidden.' : 'No real money moves until you use the live keys.'}</small></div>` : ''}
+        ${good(d.hookSecret && d.lastHook, 'Payment messages arriving', d.hookSecret ? 'No payment message yet' : 'Payment messages not set up', d.lastHook ? 'Last one ' + when(d.lastHook) : 'Follow the webhook step in the setup guide')}</section>
+        <div class="box wrap">${row ? `<table><thead><tr><th scope="col" style="width:12%">Order</th><th scope="col" style="width:20%">Name</th><th scope="col" style="width:26%">Razorpay payment ID</th><th scope="col" style="width:12%">Paid by</th><th scope="col" class="num" style="width:12%">Amount</th><th scope="col" style="width:18%">Status</th></tr></thead><tbody>${row}</tbody></table>` : '<p class="pad soft">No payments yet.</p>'}</div>
+        <p class="soft">Payouts to your bank stay in your Razorpay dashboard.</p></div>`;
+    },
 
-  function selectedDays() {
-    return [...$('r-days').querySelectorAll('.chip.on')].map(b => +b.dataset.d);
-  }
-  function setDays(days) {
-    $('r-days').querySelectorAll('.chip').forEach(b => b.classList.toggle('on', days.includes(+b.dataset.d)));
-  }
-  const radio = name => (document.querySelector(`input[name="${name}"]:checked`) || {}).value;
-  const setRadio = (name, v) => { const r = document.querySelector(`input[name="${name}"][value="${v}"]`); if (r) r.checked = true; };
+    async team() {
+      if (!teamData) teamData = await api(S('team'));
+      return teamHtml();
+    },
 
-  function readRule() {
-    const freq = $('e-repeat').value;
-    if (freq === 'none') return { freq: 'none' };
-    const rule = { freq, interval: +$('r-interval').value || 1, ends: radio('r-ends') || 'never' };
-    if (freq === 'weekly') rule.days = selectedDays();
-    if (freq === 'monthly') rule.monthMode = radio('r-mode') || 'date';
-    if (rule.ends === 'on') rule.until = $('r-until').value;
-    if (rule.ends === 'after') rule.count = +$('r-count').value;
-    return rule;
-  }
+    async account() {
+      return `<div class="stack" style="max-width:640px"><h1>My account</h1>
+        <form class="box pad2 stack" id="pw-form" novalidate><h2>Change my password</h2><label class="lb">Current password<input type="password" name="old" autocomplete="current-password"></label><label class="lb">New password<input type="password" name="password" autocomplete="new-password"><small>At least 12 characters. Three or four unrelated words work well.</small></label><label class="lb">New password again<input type="password" name="again" autocomplete="new-password"></label><div><button type="submit" class="btn">Save new password</button></div></form>
+        <form class="box pad2 stack" id="me-form" novalidate><h2>Change my name or login email</h2><label class="lb">Name<input type="text" name="name" maxlength="80" value="${esc(user.name)}"></label><label class="lb">Login email<input type="email" name="email" maxlength="120" value="${esc(user.email)}"></label><label class="lb">Current password<input type="password" name="old" autocomplete="current-password"></label><div><button type="submit" class="btn">Save details</button></div></form></div>`;
+    },
+  };
+  const storeWords = (open, taking) => `<span>${taking ? 'Store is open for orders' : open ? 'Orders have ended. Check the closing time' : 'Store is closed'}</span>`;
 
-  /** The same wording visitors see, in English. */
-  function ruleText(rule, startISO) {
-    if (!rule || rule.freq === 'none') return '';
-    const n = rule.interval || 1;
-    const start = startISO ? parseISO(startISO) : null;
-    let out = '';
-    if (rule.freq === 'daily') out = n === 1 ? 'Every day' : `Every ${n} days`;
-    if (rule.freq === 'weekly') {
-      let days = rule.days && rule.days.length ? rule.days : (start ? [start.getUTCDay()] : []);
-      days = days.slice().sort((a, b) => ((a + 6) % 7) - ((b + 6) % 7));
-      if (days.length === 1 && n === 1) out = 'Every ' + WD_LONG[days[0]];
-      else {
-        const list = days.map(d => WD_SHORT[d]);
-        const joined = list.length > 1 ? list.slice(0, -1).join(', ') + ' & ' + list[list.length - 1] : (list[0] || '…');
-        out = n === 1 ? `Every ${joined}` : `Every ${n} weeks on ${joined}`;
-      }
-    }
-    if (rule.freq === 'monthly' && start) {
-      const every = n === 1 ? 'Every month on the' : `Every ${n} months on the`;
-      out = rule.monthMode === 'weekday'
-        ? `${every} ${ORD[nthOf(startISO) - 1]} ${WD_LONG[start.getUTCDay()]}`
-        : `${every} ${ordinal(start.getUTCDate())}`;
-    }
-    if (rule.ends === 'on' && rule.until) out += `, until ${niceDate(rule.until, false)}`;
-    if (rule.ends === 'after' && rule.count) out += `, ${rule.count} times`;
-    return out;
-  }
-
-  function refreshRepeatUI() {
-    const freq = $('e-repeat').value;
-    const repeating = freq !== 'none';
-    $('repeat-box').hidden = !repeating;
-    $('enddate-wrap').hidden = repeating;          // a repeating event's sessions are single days
-    $('r-weekly').hidden = freq !== 'weekly';
-    $('r-monthly').hidden = freq !== 'monthly';
-    const n = +$('r-interval').value || 1;
-    const unit = { daily: 'day', weekly: 'week', monthly: 'month' }[freq];
-    $('r-unit').textContent = unit ? unit + (n > 1 ? 's' : '') : '';
-
-    const date = $('e-date').value;
-    if (date) {
-      const d = parseISO(date);
-      $('r-mode-date').textContent = `the ${ordinal(d.getUTCDate())} of the month`;
-      $('r-mode-weekday').textContent = `the ${ORD[nthOf(date) - 1]} ${WD_LONG[d.getUTCDay()]} of the month`;
-      if (freq === 'weekly' && !selectedDays().length) setDays([d.getUTCDay()]);
-    } else {
-      $('r-mode-date').textContent = 'the same date each month';
-      $('r-mode-weekday').textContent = 'the same weekday each month (e.g. third Saturday)';
-    }
-
-    if (repeating) {
-      const text = ruleText(readRule(), date);
-      const times = $('e-start').value ? ` · ${timeLabel($('e-start').value)}${$('e-end').value ? ' – ' + timeLabel($('e-end').value) : ''}` : '';
-      $('r-summary').innerHTML = date
-        ? `Visitors will see: <b>${esc(text)}${esc(times)}</b>`
-        : 'Choose the first date above to see how it will read.';
-    }
+  function teamHtml() {
+    const ps = teamData.people, w = ps.find(p => p.id === whoId) || ps.find(p => p.role === 'manager') || ps[0];
+    whoId = w.id;
+    const manager = w.role === 'manager', self = w.email === user.email;
+    const change = w.role !== 'owner' && (user.role === 'owner' || manager);
+    const n = p => PERMS.filter(([k]) => p.perms && p.perms[k]).length;
+    return `<div class="stack" style="gap:24px"><h1>Team and access</h1>
+      <form class="box pad stack s" id="t-form" novalidate><h2>Add a person</h2><div class="row w"><label class="lb">Name<input type="text" name="name" maxlength="80"></label><label class="lb">Login ID (their email)<input type="email" name="email" maxlength="120" placeholder="name@gmail.com" autocomplete="off"></label><label class="lb" style="flex-basis:130px">Role<select name="role"><option value="manager">Manager</option>${user.role === 'owner' ? '<option value="admin">Admin</option>' : ''}</select></label></div>
+        <div class="row w" style="align-items:flex-end"><label class="lb">Password<input type="text" name="password" autocomplete="off" placeholder="At least 12 characters"></label><button type="button" class="btn g" data-act="make" data-for="t-form">Make a strong one</button><button type="submit" class="btn">Add person</button></div><small>Copy the password and give it to them. You cannot see it again after saving, but you can always set a new one.</small></form>
+      <div class="cols"><div class="box b" style="overflow:hidden">${ps.map(p => `<button type="button" class="person" aria-pressed="${p.id === w.id}" data-who="${esc(p.id)}"><span><b>${esc(p.name)}</b><span>${esc(p.email)}</span><span>${p.role === 'owner' ? 'Everything, including refunds' : p.role === 'admin' ? 'Everything except refunds' : `${n(p)} of ${PERMS.length} things switched on`}</span><span>${p.last_seen ? 'Last logged in ' + when(p.last_seen) : 'Has not logged in yet'}</span></span><span class="pill role" style="color:#4A3340;display:inline-block;font-size:14px">${p.role[0].toUpperCase() + p.role.slice(1)}</span></button>`).join('')}</div>
+      <section class="box pad a"><h2>What ${esc(w.name)} can do</h2><p class="soft" style="margin-bottom:8px">${manager ? 'Switch on only what they need. It applies straight away.' : w.role === 'admin' ? 'An admin runs everything day to day and sets what managers can do.' : 'The owner can do everything. This cannot be switched off.'}</p>
+        ${PERMS.map(([k, label]) => `<div class="ln"><span>${label}</span>${manager ? sw(w.perms[k], label, `data-perm="${k}"`) : '<span class="soft">Yes</span>'}</div>`).join('')}<div class="ln"><span>Refund a payment</span><span class="soft">${w.role === 'owner' ? 'Yes' : 'Owner only'}</span></div>
+        ${change ? `<form class="stack s" id="d-form" novalidate style="padding-top:16px;border-top:1px solid var(--line-l)"><b>Name and login email</b><div class="row w" style="align-items:flex-end"><label class="lb">Name<input type="text" name="name" maxlength="80" value="${esc(w.name)}"></label><label class="lb">Login email<input type="email" name="email" maxlength="120" value="${esc(w.email)}"></label><button type="submit" class="btn g">Save details</button></div></form>
+        <form class="stack s" id="n-form" novalidate style="padding-top:16px"><b>Set a new password</b><div class="row w" style="align-items:flex-end"><label class="lb">New password<input type="text" name="password" autocomplete="off" placeholder="At least 12 characters"></label><button type="button" class="btn g" data-act="make" data-for="n-form">Make a strong one</button><button type="submit" class="btn g">Save password</button></div></form>
+        <div style="padding-top:12px">${ask === 'person' ? `<div class="ask"><span>Remove ${esc(w.name)}? They are logged out straight away and cannot log in again.</span><div class="row"><button type="button" class="btn red" data-act="person-remove">Remove access</button><button type="button" class="btn g" data-ask="">Keep them</button></div></div>` : '<button type="button" class="txt red" data-ask="person">Remove access</button>'}</div>` : self ? '<div style="padding-top:12px"><button type="button" class="txt" data-go="account">Change my password</button></div>' : ''}</section></div>
+      <section class="stack s"><h2>Recent activity</h2><div class="box pad hist" style="padding-top:6px;padding-bottom:6px">${teamData.activity.map((a, i) => `<div class="ln"${i ? '' : ' style="border:0"'}><span class="when">${when(a.at)}</span><span>${esc(a.who)} ${esc(a.what)}</span></div>`).join('') || '<p class="soft">Nothing yet.</p>'}</div></section></div>`;
   }
 
-  ['e-repeat', 'r-interval', 'r-count', 'r-until', 'e-date', 'e-start', 'e-end'].forEach(id =>
-    $(id).addEventListener('change', refreshRepeatUI));
-  document.querySelectorAll('input[name="r-mode"], input[name="r-ends"]').forEach(r => r.addEventListener('change', refreshRepeatUI));
-  $('r-until').addEventListener('focus', () => setRadio('r-ends', 'on'));
-  $('r-count').addEventListener('focus', () => setRadio('r-ends', 'after'));
-  $('r-days').addEventListener('click', e => {
-    const b = e.target.closest('.chip');
-    if (!b) return;
-    b.classList.toggle('on');
-    if (!selectedDays().length) b.classList.add('on');   // always keep at least one day
-    refreshRepeatUI();
-  });
+  /* ---------- things to do once a page is on screen ---------- */
+  const after = {
+    order() { const t = $('wa-text'); if (t) waHref(); },
+    handover() { $('h-code').focus(); },
+  };
+  const waHref = () => { const a = $('wa-go'); a.href = 'https://wa.me/' + a.dataset.phone + '?text=' + encodeURIComponent($('wa-text').value); };
 
-  // picking a start time suggests an end time one hour later
-  $('e-start').addEventListener('change', () => {
-    const s = $('e-start').value, e = $('e-end').value;
-    if (s && (!e || e <= s) && !$('e-enddate').value) {
-      const [h, m] = s.split(':').map(Number);
-      if (h < 23) $('e-end').value = String(h + 1).padStart(2, '0') + ':' + String(m).padStart(2, '0');
-    }
-    if (!s) $('e-end').value = '';
-    refreshRepeatUI();
-  });
-
-  /* ============================================================
-     EVENTS
-     ============================================================ */
-  let events = [];
-  let editing = null;            // the event being edited, or null for a new one
-  const photo = { url: null, uploading: null, original: null, removed: false };
-
-  function setStatusPill(pill, value) {
-    pill.querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.v === value));
+  /* ---------- hand over by code ---------- */
+  let codeTicket = 0;
+  async function lookup(code) {
+    const mine = ++codeTicket, out = $('h-out');
+    if (code.length < 4) { out.innerHTML = ''; return; }
+    let o;
+    try { o = (await api(S('code', '&code=' + code))).order; } catch (e) { if (mine === codeTicket && $('h-out')) out.innerHTML = `<p class="note bad">${esc(e.message)}</p>`; return; }
+    if (mine !== codeTicket || !$('h-out')) return;
+    if (!o) { out.innerHTML = '<p class="note bad" role="status">No paid order has this code. Check the digits, or look the person up in Orders.</p>'; return; }
+    const ok = ['new', 'confirmed', 'ready'].includes(o.status);
+    out.innerHTML = `<div class="box pad stack s"><div class="head"><div><h2>${esc(o.name)}</h2><small>${o.no}, ${money(o.total)}</small></div>${pill(o.status)}</div><div>${o.items.map(i => `<div class="ln" style="font-size:18px"><span>${esc(i.full)}</span><b>× ${i.qty}</b></div>`).join('')}</div>${ok ? `<p class="soft">Ask their name before you give it.</p><button type="button" class="btn" data-act="hand" data-id="${o.id}">Handed over</button>` : `<p class="note${o.status === 'collected' ? '' : ' bad'}" role="status">${o.status === 'collected' ? 'Already handed over. Do not give it again.' : 'This order was refunded. Do not give it.'}</p>`}</div>`;
   }
-  const getStatusPill = pill => (pill.querySelector('button.on') || {}).dataset.v || 'upcoming';
-  $('e-status').addEventListener('click', e => {
+
+  /* ============================================================ CLICKS */
+  const DONE = { confirm: 'confirmed', pack: 'packed', collect: 'handed over', refund: 'refunded' };
+  document.addEventListener('click', async e => {
     const b = e.target.closest('button');
-    if (b) setStatusPill($('e-status'), b.dataset.v);
-  });
+    if (!b || !user) return;
+    const d = b.dataset;
+    if (d.go) { if (d.go.startsWith('product')) dropDraft(); ask = ''; go(d.go); return; }
+    if (d.ask !== undefined) { ask = d.ask; if (location.hash.startsWith('#product/')) readDraft(); repaint(); return; }
+    if (d.filter) { filter = d.filter; document.querySelectorAll('[data-filter]').forEach(x => x.setAttribute('aria-pressed', x === b)); $('o-table').innerHTML = ordersTable(); return; }
+    if (d.pcat) { pcat = d.pcat; draw(); return; }
+    if (d.who) { whoId = d.who; ask = ''; view.innerHTML = teamHtml(); return; }
 
-  function showPhoto(src, progress, state, cls) {
-    $('e-pv').innerHTML = src
-      ? `<img src="${esc(src)}" alt="">${progress != null ? `<div class="progress${cls ? ' ' + cls : ''}"><i style="width:${Math.round(progress * 100)}%"></i></div>` : ''}`
-      : '<span>No photo</span>';
-    $('e-photo-state').textContent = state || '';
-    $('e-photo-state').className = 'state' + (cls === 'done' ? ' ok' : cls === 'fail' ? ' bad' : '');
-    $('e-photo-remove').hidden = !src;
-  }
-
-  function openForm(ev) {
-    if (photo.url && photo.url !== photo.original) discardUpload(photo.url);
-    editing = ev || null;
-    Object.assign(photo, { url: ev ? ev.image || null : null, original: ev ? ev.image || null : null, uploading: null, removed: false });
-
-    $('form-title').textContent = ev ? 'Edit event' : 'New event';
-    $('e-title').value = ev ? ev.title || '' : '';
-    $('e-date').value = ev ? ev.date || '' : '';
-    $('e-start').value = ev && ev.startTime || '';
-    $('e-end').value = ev && ev.endTime || '';
-    $('e-enddate').value = ev && ev.endDate || '';
-    $('e-venue').value = ev ? ev.venue || '' : '';
-    $('e-location').value = ev ? ev.location || '' : '';
-    $('e-map').value = ev ? ev.mapLink || '' : '';
-    $('e-desc').value = ev ? ev.description || '' : '';
-    $('e-link').value = ev ? ev.link || '' : '';
-    $('e-title-mr').value = ev ? ev.title_mr || '' : '';
-    $('e-desc-mr').value = ev ? ev.description_mr || '' : '';
-    setStatusPill($('e-status'), ev ? ev.status || 'upcoming' : 'upcoming');
-
-    const old = ev && ev.time && !ev.startTime;
-    $('e-oldtime').hidden = !old;
-    if (old) $('e-oldtime').textContent = `This event was saved with the time written as “${ev.time}”. Pick the times above to replace it, or leave them empty to keep it.`;
-
-    const r = ev && ev.repeat || { freq: 'none' };
-    $('e-repeat').value = r.freq || 'none';
-    $('r-interval').value = String(r.interval || 1);
-    setDays(r.days || []);
-    setRadio('r-mode', r.monthMode || 'date');
-    setRadio('r-ends', r.ends || 'never');
-    $('r-until').value = r.until || '';
-    $('r-count').value = String(r.count || 4);
-
-    showPhoto(photo.url, null, photo.url ? 'Current photo' : '');
-    $('e-photo').value = '';
-    $('event-form').hidden = false;
-    $('new-event').hidden = true;
-    refreshRepeatUI();
-    $('event-form').scrollIntoView({ behavior: 'smooth', block: 'start' });
-    setTimeout(() => $('e-title').focus(), 300);
-  }
-
-  function closeForm(saved) {
-    if (!saved && photo.url && photo.url !== photo.original) discardUpload(photo.url);
-    if (photo.uploading) photo.uploading.abort();
-    Object.assign(photo, { url: null, uploading: null, original: null, removed: false });
-    $('event-form').hidden = true;
-    $('new-event').hidden = false;
-    editing = null;
-  }
-
-  $('new-event').addEventListener('click', () => openForm(null));
-  $('cancel-event').addEventListener('click', () => closeForm(false));
-
-  $('e-photo').addEventListener('change', async e => {
-    const f = e.target.files[0];
-    e.target.value = '';
-    if (!f) return;
-    if (photo.uploading) photo.uploading.abort();
-    if (photo.url && photo.url !== photo.original) discardUpload(photo.url);
-    photo.url = null;
-    let data;
-    try { data = await shrink(f); } catch (err) { toast(err.message, true); return; }
-    showPhoto(data, 0, 'Uploading… 0%');
-    $('save-event').disabled = true;
-    const up = uploadWithProgress(data, 'events', p => showPhoto(data, p, p < 1 ? `Uploading… ${Math.round(p * 100)}%` : 'Finishing…'));
-    photo.uploading = up;
-    try {
-      photo.url = await up;
-      photo.removed = false;
-      showPhoto(data, 1, 'Uploaded — press Save event to keep it.', 'done');
-    } catch (err) {
-      if (err.message !== 'cancelled') { showPhoto(data, 1, err.message, 'fail'); toast(err.message, true); }
-    } finally {
-      photo.uploading = null;
-      $('save-event').disabled = false;
-    }
-  });
-
-  $('e-photo-remove').addEventListener('click', () => {
-    if (photo.uploading) photo.uploading.abort();
-    if (photo.url && photo.url !== photo.original) discardUpload(photo.url);
-    photo.url = null;
-    photo.removed = true;
-    showPhoto(null);
-  });
-
-  $('event-form').addEventListener('submit', async e => {
-    e.preventDefault();
-    if (photo.uploading) { toast('Please wait for the photo to finish uploading.', true); return; }
-    const repeating = $('e-repeat').value !== 'none';
-    const event = {
-      title: $('e-title').value,
-      date: $('e-date').value,
-      endDate: repeating ? '' : $('e-enddate').value,
-      startTime: $('e-start').value,
-      endTime: $('e-end').value,
-      venue: $('e-venue').value,
-      location: $('e-location').value,
-      mapLink: $('e-map').value.trim(),
-      description: $('e-desc').value,
-      link: $('e-link').value.trim(),
-      title_mr: $('e-title-mr').value,
-      description_mr: $('e-desc-mr').value,
-      status: getStatusPill($('e-status')),
-      repeat: readRule(),
-      keepOldTime: !!(editing && editing.time),
-    };
-    // friendly checks before the server's
-    if (!event.title.trim()) { toast('Please give the event a name.', true); $('e-title').focus(); return; }
-    if (!event.date) { toast('Please choose the date.', true); $('e-date').focus(); return; }
-    if (event.endTime && !event.startTime) { toast('Please choose a start time too.', true); return; }
-    if (!event.endDate && event.startTime && event.endTime && event.endTime <= event.startTime) {
-      toast('The end time must be later than the start time.', true); return;
-    }
-    if (event.endDate && event.endDate < event.date) { toast('The end date cannot be before the start date.', true); return; }
-    if (repeating && event.repeat.ends === 'on' && !event.repeat.until) { toast('Please choose when the repeating event ends.', true); return; }
-    if (event.mapLink && !/^https:\/\//i.test(event.mapLink)) { toast('The Google Maps link should start with https://', true); return; }
-
-    const body = { event, imageUrl: photo.url && photo.url !== photo.original ? photo.url : undefined };
-    if (editing) { body.id = editing.id; body.removeImage = photo.removed && !photo.url; }
-    const wasEditing = !!editing;
-    busy(true, 'Saving…');
-    try {
-      const out = await api('/api/admin/events', wasEditing ? 'PUT' : 'POST', body);
-      events = out.events;
-      renderEvents();
-      closeForm(true);
-      toast(wasEditing ? 'Event updated.' : 'Event saved. It is now on the website.');
-    } catch (err) {
-      toast(err.message, true);
-    } finally {
-      busy(false);
-    }
-  });
-
-  async function setStatus(id, status) {
-    busy(true, 'Updating…');
-    try {
-      const out = await api('/api/admin/events', 'PATCH', { id, status });
-      events = out.events;
-      renderEvents();
-      toast(status === 'past' ? 'Moved to Past events.' : 'Moved to Upcoming events.');
-    } catch (err) { toast(err.message, true); } finally { busy(false); }
-  }
-
-  async function removeEvent(id) {
-    const ev = events.find(x => x.id === id);
-    if (!confirm(`Delete "${ev ? ev.title : 'this event'}"?\n\nThis cannot be undone.`)) return;
-    busy(true, 'Deleting…');
-    try {
-      const out = await api('/api/admin/events?id=' + encodeURIComponent(id), 'DELETE');
-      events = out.events;
-      renderEvents();
-      toast('Event deleted.');
-    } catch (err) { toast(err.message, true); } finally { busy(false); }
-  }
-
-  function whenText(ev) {
-    let d;
-    if (ev.repeat) d = ev.next ? 'Next: ' + niceDate(ev.next) : 'Last: ' + niceDate(ev.last || ev.date);
-    else if (ev.endDate) d = niceDate(ev.date) + ' – ' + niceDate(ev.endDate);
-    else d = niceDate(ev.date);
-    const t = ev.startTime ? timeLabel(ev.startTime) + (ev.endTime ? ' – ' + timeLabel(ev.endTime) : '') : (ev.time || '');
-    return d + (t ? ' · ' + t : '');
-  }
-
-  function eventRow(ev) {
-    const img = ev.image ? `<img class="thumb" src="${esc(ev.image)}" alt="" loading="lazy">` : '<div class="ph">✦</div>';
-    const where = [ev.venue, ev.location].filter(Boolean).join(', ');
-    const rep = ruleText(ev.repeat, ev.date);
-    const over = ev.status !== 'past' && ev.ended;
-    return `
-      <article class="ev" data-id="${esc(ev.id)}">
-        ${img}
-        <div>
-          <h3>${esc(ev.title)}</h3>
-          <div class="meta">${esc(whenText(ev))}</div>
-          ${rep ? `<div class="meta rep">↻ ${esc(rep)}</div>` : ''}
-          ${where ? `<div class="meta">${esc(where)}${ev.mapLink ? ' · map link added' : ''}</div>` : ''}
-        </div>
-        <div class="acts">
-          <div class="pill small" data-act="status">
-            <button type="button" class="up ${ev.status !== 'past' ? 'on' : ''}" data-v="upcoming">Upcoming</button>
-            <button type="button" class="past ${ev.status === 'past' ? 'on' : ''}" data-v="past">Past</button>
-          </div>
-          <div class="row">
-            <button type="button" class="btn ghost small" data-act="edit">Edit</button>
-            <button type="button" class="btn danger small" data-act="delete">Delete</button>
-          </div>
-        </div>
-        ${over ? `<div class="nudge"><span>${ev.repeat ? 'This repeating event has finished.' : 'This date has passed.'} Move it to Past events?</span>
-          <button type="button" class="btn small" data-act="to-past">Move to Past</button></div>` : ''}
-      </article>`;
-  }
-
-  function renderEvents() {
-    const up = events.filter(e => e.status !== 'past');
-    const past = events.filter(e => e.status === 'past').reverse();
-    $('n-up').textContent = `(${up.length})`;
-    $('n-past').textContent = `(${past.length})`;
-    $('list-up').innerHTML = up.length ? up.map(eventRow).join('')
-      : '<div class="empty">No upcoming events. Tap “Add a new event” to create one.</div>';
-    $('list-past').innerHTML = past.length ? past.map(eventRow).join('')
-      : '<div class="empty">Past events will appear here once you move them.</div>';
-  }
-
-  $('tab-events').addEventListener('click', e => {
-    const card = e.target.closest('.ev');
-    if (!card) return;
-    const id = card.dataset.id;
-    const pillBtn = e.target.closest('[data-act="status"] button');
-    if (pillBtn) {
-      const ev = events.find(x => x.id === id);
-      if (ev && ev.status !== pillBtn.dataset.v) setStatus(id, pillBtn.dataset.v);
-      return;
-    }
-    const act = e.target.closest('[data-act]');
-    if (!act) return;
-    if (act.dataset.act === 'edit') openForm(events.find(x => x.id === id));
-    if (act.dataset.act === 'delete') removeEvent(id);
-    if (act.dataset.act === 'to-past') setStatus(id, 'past');
-  });
-
-  async function loadEvents() {
-    try {
-      const out = await api('/api/admin/events');
-      events = out.events || [];
-      renderEvents();
-    } catch (err) { toast(err.message, true); }
-  }
-
-  /* ============================================================
-     GALLERY
-     Step 1: choose photos -> each uploads with its own progress bar
-     Step 2: add a caption -> press Save (or Save all)
-     ============================================================ */
-  let photos = [];
-  let maxPhotos = 15;
-  const drafts = [];             // { key, preview, url, state, progress, job }
-  const editedCaptions = {};     // saved photo id -> caption typed but not saved yet
-  let seq = 0;
-
-  const room = () => maxPhotos - photos.length - drafts.length;
-
-  function updateCount() {
-    $('g-count').textContent = `${photos.length} / ${maxPhotos}`;
-    $('g-add').hidden = room() <= 0;
-    $('drafts-wrap').hidden = !drafts.length;
-    $('save-all').hidden = drafts.filter(d => d.state === 'ready').length < 2;
-  }
-
-  /* ---- drafts ---- */
-  function draftCard(d) {
-    return `
-      <div class="ph-card draft" data-key="${d.key}">
-        <div class="img"><img src="${esc(d.preview || '')}" alt=""><span class="badge">New</span></div>
-        <div class="in">
-          <div class="progress"><i style="width:0%"></i></div>
-          <span class="state">Waiting…</span>
-          <input type="text" maxlength="160" placeholder="Caption (optional)" data-role="caption">
-          <div class="row">
-            <button type="button" class="btn ok small" data-act="save" disabled>Save</button>
-            <button type="button" class="btn ghost small" data-act="retry" hidden>Try again</button>
-            <button type="button" class="btn danger small" data-act="remove">Remove</button>
-          </div>
-        </div>
-      </div>`;
-  }
-
-  function paintDraft(d) {
-    const el = $('d-grid').querySelector(`[data-key="${d.key}"]`);
-    if (!el) return;
-    if (d.preview) el.querySelector('.img img').src = d.preview;
-    const bar = el.querySelector('.progress');
-    bar.className = 'progress' + (d.state === 'ready' ? ' done' : d.state === 'failed' ? ' fail' : '');
-    bar.querySelector('i').style.width = Math.round((d.state === 'ready' || d.state === 'failed' ? 1 : d.progress) * 100) + '%';
-    const st = el.querySelector('.state');
-    st.className = 'state' + (d.state === 'ready' ? ' ok' : d.state === 'failed' ? ' bad' : '');
-    st.textContent = {
-      waiting: 'Waiting to upload…',
-      preparing: 'Preparing photo…',
-      uploading: d.progress < 0.97 ? `Uploading… ${Math.round(d.progress * 100)}%` : 'Finishing upload…',
-      ready: 'Uploaded ✓ Add a caption and press Save.',
-      saving: 'Saving…',
-      failed: d.error || 'Upload failed.',
-    }[d.state];
-    el.querySelector('[data-act="save"]').disabled = d.state !== 'ready';
-    el.querySelector('[data-act="retry"]').hidden = d.state !== 'failed';
-    el.querySelector('[data-act="remove"]').disabled = d.state === 'saving';
-    updateCount();
-  }
-
-  let active = 0;
-  const queue = [];
-  function pump() {
-    while (active < 2 && queue.length) {
-      const d = queue.shift();
-      if (!drafts.includes(d)) continue;
-      active++;
-      runUpload(d).finally(() => { active--; pump(); });
-    }
-  }
-
-  async function runUpload(d) {
-    try {
-      if (!d.data) {
-        d.state = 'preparing'; paintDraft(d);
-        d.data = await shrink(d.file);
-        d.preview = d.data;
+    if (d.do) {
+      const out = await run(d.do === 'refund' ? 'Refunding…' : d.do === 'check' ? 'Asking Razorpay…' : 'Saving…', () => api(S('orders'), 'POST', { id: Number(d.order), act: d.do }));
+      ask = '';
+      if (out) {
+        const o = out.order;
+        toast(d.do === 'check' ? (o.status === 'unpaid' ? `${o.no} is still not paid.` : `${o.no}: ${STATUS[o.status].toLowerCase()}.`) : `${o.no} ${DONE[d.do]}.${['confirm', 'pack'].includes(d.do) && user.can.view ? ' You can message them on WhatsApp now.' : ''}`);
       }
-      d.state = 'uploading'; d.progress = 0; paintDraft(d);
-      d.job = uploadWithProgress(d.data, 'gallery', p => { d.progress = p; paintDraft(d); });
-      d.url = await d.job;
-      d.state = 'ready';
-    } catch (err) {
-      if (err.message === 'cancelled') return;
-      d.state = 'failed';
-      d.error = err.message;
-    } finally {
-      d.job = null;
-      paintDraft(d);
+      draw(); return;
     }
-  }
+    if (d.sale) {
+      const on = b.getAttribute('aria-checked') !== 'true';
+      if (await run('Saving…', () => api(S('products'), 'PATCH', { id: d.sale, opt: d.opt, on }))) toast(on ? 'Back on sale.' : 'Marked sold out.');
+      draw(); return;
+    }
+    if (d.perm) {
+      const w = teamData.people.find(p => p.id === whoId);
+      const out = await run('Saving…', () => api(S('team'), 'PATCH', { id: w.id, perms: { ...w.perms, [d.perm]: !w.perms[d.perm] } }));
+      if (out) teamData = out;
+      view.innerHTML = teamHtml(); return;
+    }
+    switch (d.act) {
+      case 'missing': pcat = 'missing'; go('products'); break;
+      case 'store': {
+        const open = b.getAttribute('aria-checked') !== 'true';
+        if (await run('Saving…', () => api(S('settings'), 'PUT', { open }))) toast(open ? 'Store open.' : 'Store closed. Customers see the closed screen.');
+        draw(); break;
+      }
+      case 'csv': {
+        const out = await run('Preparing the list…', () => api(S('csv')));
+        if (!out) break;
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(new Blob([out.csv], { type: 'text/csv;charset=utf-8' }));
+        a.download = 'urjita-retreat-orders.csv'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+        break;
+      }
+      case 'copy': try { await navigator.clipboard.writeText('https://urjitapranichealing.com/retreat'); toast('Link copied.'); } catch (x) { toast('Could not copy. Press and hold the link to copy it.', true); } break;
+      case 'hand': {
+        const out = await run('Saving…', () => api(S('orders'), 'POST', { id: Number(d.id), act: 'collect' }));
+        if (out) { toast(`${out.order.no} handed over.`); $('h-code').value = ''; $('h-out').innerHTML = `<p class="note" role="status">${out.order.no} for ${esc(out.order.name)} is handed over. Type the next code.</p>`; $('h-code').focus(); } else lookup($('h-code').value);
+        break;
+      }
+      case 'opt-add': readDraft(); draft.opts.push({ label: '', price: null, on: true }); repaint(); break;
+      case 'opt-remove': readDraft(); draft.opts.splice(Number(d.i), 1); repaint(); break;
+      case 'product-delete': {
+        const name = draft.name;
+        if (await run('Deleting…', () => api(S('products', '&id=' + encodeURIComponent(draft.id)), 'DELETE'))) { draft = null; ask = ''; toast(name + ' deleted.'); go('products'); }
+        break;
+      }
+      case 'make': {
+        const a = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789', out = [];
+        while (out.length < 16) { const n = crypto.getRandomValues(new Uint8Array(1))[0]; if (n < 224) out.push(a[n % 56]); }
+        $(d.for).elements.password.value = out.join('').replace(/(.{4})(?=.)/g, '$1-'); break;
+      }
+      case 'person-remove': {
+        const w = teamData.people.find(p => p.id === whoId);
+        const out = await run('Removing…', () => api(S('team', '&id=' + w.id), 'DELETE'));
+        if (out) { teamData = out; whoId = null; toast(w.name + ' can no longer log in.'); }
+        ask = ''; view.innerHTML = teamHtml(); break;
+      }
+    }
+  });
+  async function repaint() { const y = window.scrollY; await draw(); window.scrollTo(0, y); }
 
-  $('g-files').addEventListener('change', e => {
-    const files = [...e.target.files];
-    e.target.value = '';
-    if (!files.length) return;
-    const space = room();
-    if (files.length > space) {
-      toast(space > 0 ? `Only ${space} more photo${space === 1 ? '' : 's'} can be added. Taking the first ${space}.` : 'The gallery is full (15 photos).', true);
+  document.addEventListener('input', e => {
+    const t = e.target;
+    if (t.id === 'o-search') { query = t.value; $('o-table').innerHTML = ordersTable(); }
+    if (t.id === 'h-code') { t.value = t.value.replace(/\D/g, ''); lookup(t.value); }
+    if (t.id === 'wa-text') waHref();
+    if (t.dataset.o === 'price') t.value = t.value.replace(/\D/g, '').slice(0, 6);
+    if (t.closest && t.closest('#p-form')) {
+      readDraft();
+      const f = draft.opts.find(o => o.price !== null);
+      $('pv-name').textContent = draft.name || 'Product name'; $('pv-price').textContent = f ? money(f.price) : 'Price coming soon';
     }
-    files.slice(0, Math.max(0, space)).forEach(file => {
-      const d = { key: 'd' + (++seq), file, preview: URL.createObjectURL(file), url: null, state: 'waiting', progress: 0 };
-      drafts.push(d);
-      $('d-grid').insertAdjacentHTML('beforeend', draftCard(d));
-      paintDraft(d);
-      queue.push(d);
+  });
+
+  /* ---------- product form ---------- */
+  function readDraft() {
+    const f = $('p-form');
+    if (!f || !draft) return;
+    f.querySelectorAll('[data-p]').forEach(i => { draft[i.dataset.p] = i.type === 'checkbox' ? i.checked : i.value; });
+    f.querySelectorAll('[data-o]').forEach(i => {
+      const o = draft.opts[Number(i.dataset.i)];
+      if (o) o[i.dataset.o] = i.type === 'checkbox' ? i.checked : i.dataset.o === 'price' ? (i.value === '' ? null : Number(i.value)) : i.value;
     });
-    updateCount();
-    pump();
-  });
-
-  async function saveDraft(d, quiet) {
-    const el = $('d-grid').querySelector(`[data-key="${d.key}"]`);
-    const caption = el ? el.querySelector('[data-role="caption"]').value : '';
-    d.state = 'saving'; paintDraft(d);
+  }
+  function dropDraft() {
+    if (draft && draftPhoto) { if (draftPhoto.job) draftPhoto.job.abort(); if (draft.img !== draftPhoto.original && /^https:/.test(draft.img)) discard(draft.img); }
+    draft = null;
+  }
+  document.addEventListener('change', async e => {
+    if (e.target.id !== 'p-photo') return;
+    const file = e.target.files[0], d = draft, ph = draftPhoto;
+    if (!file) return;
+    const say = t => { ph.state = t; if (draft === d && $('p-state')) $('p-state').textContent = t; };
     try {
-      const out = await api('/api/admin/gallery', 'POST', { url: d.url, caption });
-      photos = out.photos;
-      maxPhotos = out.max || maxPhotos;
-      drafts.splice(drafts.indexOf(d), 1);
-      if (el) el.remove();
-      renderGallery();
-      if (!quiet) toast('Photo saved to the gallery.');
-      return true;
-    } catch (err) {
-      d.state = 'ready'; paintDraft(d);
-      toast(err.message, true);
-      return false;
-    }
-  }
-
-  function removeDraft(d) {
-    if (d.job) d.job.abort();
-    const qi = queue.indexOf(d);
-    if (qi >= 0) queue.splice(qi, 1);
-    if (d.url) discardUpload(d.url);
-    drafts.splice(drafts.indexOf(d), 1);
-    const el = $('d-grid').querySelector(`[data-key="${d.key}"]`);
-    if (el) el.remove();
-    updateCount();
-  }
-
-  $('d-grid').addEventListener('click', e => {
-    const btn = e.target.closest('button[data-act]');
-    if (!btn) return;
-    const d = drafts.find(x => x.key === btn.closest('.ph-card').dataset.key);
-    if (!d) return;
-    if (btn.dataset.act === 'save') saveDraft(d);
-    if (btn.dataset.act === 'remove') removeDraft(d);
-    if (btn.dataset.act === 'retry') { d.state = 'waiting'; d.error = ''; paintDraft(d); queue.push(d); pump(); }
+      say('Preparing photo…');
+      const small = await shrink(file, 1500);
+      if (ph.job) ph.job.abort();
+      ph.job = upload(small, 'products', p => say(p < 1 ? `Uploading… ${Math.round(p * 100)}%` : 'Finishing…'));
+      const url = await ph.job;
+      ph.job = null;
+      if (draft !== d) { discard(url); return; }
+      readDraft();
+      if (d.img !== ph.original) discard(d.img);
+      d.img = url; ph.state = 'Uploaded. Press Save product to keep it.';
+      repaint();
+    } catch (err) { ph.job = null; if (err.message !== 'cancelled') { say(err.message); toast(err.message, true); } }
   });
 
-  $('save-all').addEventListener('click', async () => {
-    const ready = drafts.filter(d => d.state === 'ready');
-    let n = 0;
-    for (const d of ready) if (await saveDraft(d, true)) n++;
-    if (n) toast(`${n} photo${n === 1 ? '' : 's'} saved to the gallery.`);
-  });
-
-  /* ---- saved photos ---- */
-  function renderGallery() {
-    updateCount();
-    if (!photos.length) {
-      $('g-grid').innerHTML = '<div class="empty" style="grid-column:1/-1">No photos in the gallery yet. The gallery stays hidden on the website until you save the first one.</div>';
-      return;
-    }
-    $('g-grid').innerHTML = photos.map((p, i) => {
-      const typed = editedCaptions[p.id];
-      const value = typed != null ? typed : (p.caption || '');
-      return `
-      <div class="ph-card" data-id="${esc(p.id)}">
-        <div class="img"><img src="${esc(p.url)}" alt="" loading="lazy"></div>
-        <div class="in">
-          <span class="num">Photo ${i + 1} of ${photos.length}</span>
-          <input type="text" maxlength="160" placeholder="Caption (optional)" value="${esc(value)}" data-role="caption">
-          <div class="row">
-            <button type="button" class="btn ok small" data-act="save-caption" ${typed != null && typed !== (p.caption || '') ? '' : 'disabled'}>Save caption</button>
-            <span class="state" data-role="saved"></span>
-          </div>
-          <div class="row">
-            <div class="row" style="gap:.3rem">
-              <button type="button" class="btn ghost small" data-act="left" ${i === 0 ? 'disabled' : ''} aria-label="Move earlier">←</button>
-              <button type="button" class="btn ghost small" data-act="right" ${i === photos.length - 1 ? 'disabled' : ''} aria-label="Move later">→</button>
-            </div>
-            <button type="button" class="btn danger small" data-act="delete">Delete</button>
-          </div>
-        </div>
-      </div>`;
-    }).join('');
-  }
-
-  async function loadGallery() {
-    try {
-      const out = await api('/api/admin/gallery');
-      photos = out.photos || [];
-      maxPhotos = out.max || 15;
-      renderGallery();
-    } catch (err) { toast(err.message, true); }
-  }
-
-  // typing a caption enables its Save button
-  $('g-grid').addEventListener('input', e => {
-    if (e.target.dataset.role !== 'caption') return;
-    const card = e.target.closest('.ph-card');
-    const p = photos.find(x => x.id === card.dataset.id);
-    const changed = e.target.value !== (p.caption || '');
-    if (changed) editedCaptions[p.id] = e.target.value; else delete editedCaptions[p.id];
-    card.querySelector('[data-act="save-caption"]').disabled = !changed;
-    card.querySelector('[data-role="saved"]').textContent = changed ? 'Not saved yet' : '';
-  });
-
-  $('g-grid').addEventListener('click', async e => {
-    const btn = e.target.closest('button[data-act]');
-    if (!btn) return;
-    const card = btn.closest('.ph-card');
-    const id = card.dataset.id;
-    const i = photos.findIndex(p => p.id === id);
-
-    if (btn.dataset.act === 'save-caption') {
-      btn.disabled = true;
-      try {
-        const out = await api('/api/admin/gallery', 'PUT', { id, caption: card.querySelector('[data-role="caption"]').value });
-        photos = out.photos;
-        delete editedCaptions[id];
-        card.querySelector('[data-role="saved"]').textContent = 'Saved ✓';
-        card.querySelector('[data-role="saved"]').className = 'state ok';
-      } catch (err) { btn.disabled = false; toast(err.message, true); }
-      return;
-    }
-
-    if (btn.dataset.act === 'delete') {
-      if (!confirm('Remove this photo from the gallery?')) return;
-      busy(true, 'Removing…');
-      try {
-        const out = await api('/api/admin/gallery?id=' + encodeURIComponent(id), 'DELETE');
-        photos = out.photos;
-        delete editedCaptions[id];
-        renderGallery();
-        toast('Photo removed.');
-      } catch (err) { toast(err.message, true); } finally { busy(false); }
-      return;
-    }
-
-    const j = btn.dataset.act === 'left' ? i - 1 : i + 1;
-    if (j < 0 || j >= photos.length) return;
-    const order = photos.map(p => p.id);
-    [order[i], order[j]] = [order[j], order[i]];
-    busy(true, 'Reordering…');
-    try {
-      const out = await api('/api/admin/gallery', 'PUT', { order });
-      photos = out.photos;
-      renderGallery();
-    } catch (err) { toast(err.message, true); } finally { busy(false); }
-  });
-
-  /* ---- don't lose work by accident ---- */
-  function hasUnsaved() {
-    return drafts.length > 0 || Object.keys(editedCaptions).length > 0;
-  }
-  window.addEventListener('beforeunload', e => {
-    if (!hasUnsaved()) return;
+  /* ---------- forms ---------- */
+  document.addEventListener('submit', async e => {
+    const f = e.target;
+    if (!user || f.id === 'event-form') return;
     e.preventDefault();
-    e.returnValue = '';
+    const v = Object.fromEntries(new FormData(f));
+    if (f.id === 'p-form') {
+      readDraft();
+      if (draftPhoto.job) { toast('Please wait for the photo to finish uploading.', true); return; }
+      const out = await run('Saving…', () => api(S('products'), 'POST', { product: draft }));
+      if (out) { toast(draft.name + ' saved.'); draft = null; ask = ''; go('products'); }
+    }
+    if (f.id === 'r-form') { if (await run('Saving…', () => api(S('settings'), 'PUT', { settings: v }))) { toast('Settings saved.'); draw(); } }
+    if (f.id === 't-form') {
+      const out = await run('Adding…', () => api(S('team'), 'POST', { person: v }));
+      if (out) { teamData = out; whoId = out.id; view.innerHTML = teamHtml(); toast(v.name + ' can log in now.'); }
+    }
+    if (f.id === 'n-form') { const out = await run('Saving…', () => api(S('team'), 'PATCH', { id: whoId, password: v.password })); if (out) { teamData = out; toast('New password saved. Give it to them.'); } }
+    if (f.id === 'd-form') { const out = await run('Saving…', () => api(S('team'), 'PATCH', { id: whoId, name: v.name, email: v.email })); if (out) { teamData = out; view.innerHTML = teamHtml(); toast('Details saved.'); } }
+    if (f.id === 'pw-form') {
+      if (v.password !== v.again) { toast('The two new passwords are not the same.', true); return; }
+      if (await run('Saving…', () => api(S('password'), 'POST', { old: v.old, password: v.password }))) { f.reset(); toast('Your new password is saved.'); }
+    }
+    if (f.id === 'me-form') { const out = await run('Saving…', () => api(S('me'), 'POST', v)); if (out) { user.name = out.name; user.email = out.email; $('who').textContent = `${user.name}, ${user.role}`; f.elements.old.value = ''; toast('Your details are saved.'); } }
   });
+  window.addEventListener('hashchange', () => { if (!location.hash.startsWith('#team')) teamData = null; if (!location.hash.startsWith('#product/')) dropDraft(); ask = ''; });
 
+  window.UrjitaAdmin = { $, esc, api, toast, busy, upload, discard, shrink, sw };
   /* ---------- start ---------- */
-  api('/api/admin/session')
-    .then(s => (s.loggedIn ? showApp() : showLogin()))
-    .catch(() => showLogin());
+  window.addEventListener('load', () => api('/api/admin/session').then(s => (s.loggedIn ? enter(s.user) : showLogin())).catch(e => showLogin(e.message)));
 })();

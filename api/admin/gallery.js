@@ -3,6 +3,7 @@
 //   POST   { url, caption }        save an uploaded photo into the gallery
 //   PUT    { order: [ids] }        reorder
 //   PUT    { id, caption }         change a caption
+//   PUT    { id, hidden }          show / hide without deleting
 //   DELETE ?id=...                 remove a photo
 import crypto from 'node:crypto';
 import { route, HttpError, clean } from '../_lib/http.js';
@@ -38,7 +39,7 @@ export default route({
   },
 
   async PUT(req) {
-    const { order, id, caption } = req.body || {};
+    const { order, id, caption, hidden } = req.body || {};
     let photos = await load();
     if (Array.isArray(order)) {
       const byId = new Map(photos.map(p => [p.id, p]));
@@ -48,7 +49,11 @@ export default route({
     } else {
       const p = photos.find(x => x.id === id);
       if (!p) throw new HttpError(404, 'That photo no longer exists. Refresh the page.');
-      p.caption = clean(caption, 160);
+      if (typeof hidden === 'boolean') {
+        if (hidden) p.hidden = true; else delete p.hidden;
+      } else {
+        p.caption = clean(caption, 160);
+      }
     }
     await writeJSON(FILE, photos);
     return { photos, max: MAX };
@@ -64,4 +69,4 @@ export default route({
     await removeImage(gone.url);
     return { photos, max: MAX };
   },
-}, { admin: true });
+}, { admin: true, perm: 'events' });

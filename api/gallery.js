@@ -9,7 +9,7 @@ export default route({
     res.setHeader('Cache-Control', 'public, s-maxage=30, stale-while-revalidate=300');
     try {
       const photos = await readJSON(GALLERY_FILE, []);
-      return { photos: photos.map(({ id, url, caption }) => ({ id, url, caption: caption || '' })) };
+      return { photos: photos.filter(p => !p.hidden).map(({ id, url, caption }) => ({ id, url, caption: caption || '' })) };
     } catch (e) {
       console.error(e);
       return { photos: [] };

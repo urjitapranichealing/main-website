@@ -29,6 +29,7 @@ export function normaliseEvent(input = {}, existing = {}) {
     link:           httpsUrl(input.link, 'registration link'),
     status:         input.status === 'past' ? 'past' : 'upcoming',
   };
+  if (input.hidden) ev.hidden = true; else delete ev.hidden;   // hidden events stay in the admin only
 
   // Older events had free-text times. They keep it only until a time is chosen from the lists.
   delete ev.time;
@@ -91,7 +92,7 @@ function pick(ev) {
 
 export function splitForPublic(all = []) {
   const today = todayIndia();
-  const shown = all.map(e => annotate(e, today));
+  const shown = all.filter(e => !e.hidden).map(e => annotate(e, today));
   const upcoming = shown.filter(e => e.status !== 'past')
     // live dates first, soonest first; anything already over drops to the end
     .sort((a, b) => (a.ended - b.ended) || sortKey(a).localeCompare(sortKey(b)))

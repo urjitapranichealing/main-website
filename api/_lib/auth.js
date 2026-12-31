@@ -1,42 +1,45 @@
-// Password login with a signed, HttpOnly session cookie.
-// The only secret is ADMIN_PASSWORD, set in Vercel -> Settings -> Environment Variables.
-// Changing that password logs everyone out immediately.
+// Logins for the admin. People and their (one-way scrambled) passwords live in Supabase.
+// The browser only holds a signed, HttpOnly cookie. Permissions are read fresh on every request,
+// so removing a person or switching something off works straight away.
 import crypto from 'node:crypto';
+import { select, eq, dbReady } from './db.js';
 
 const COOKIE = 'urjita_admin';
 const TTL_SECONDS = 12 * 60 * 60; // 12 hours
 
-const password = () => process.env.ADMIN_PASSWORD || '';
-const key = () => crypto.createHash('sha256').update('urjita-session|' + password()).digest();
-const sign = value => crypto.createHmac('sha256', key()).update(value).digest('base64url');
+export const PERMS = ['view', 'confirm', 'pack', 'handover', 'stock', 'products', 'events', 'store', 'payments', 'export'];
 
-export function checkPassword(input) {
-  const real = password();
-  if (!real) return false;
-  const a = crypto.createHash('sha256').update(String(input || '')).digest();
-  const b = crypto.createHash('sha256').update(real).digest();
-  return crypto.timingSafeEqual(a, b);
-}
+const secret = () => crypto.createHash('sha256').update('urjita-session-v2|' + (process.env.SUPABASE_SECRET_KEY || '')).digest();
+const sign = value => crypto.createHmac('sha256', secret()).update(value).digest('base64url');
 
-export function startSession(res) {
-  const expires = String(Math.floor(Date.now() / 1000) + TTL_SECONDS);
+export function startSession(res, id, version) {
+  const body = [id, version, Math.floor(Date.now() / 1000) + TTL_SECONDS].join('.');
   res.setHeader('Set-Cookie',
-    `${COOKIE}=${expires}.${sign(expires)}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${TTL_SECONDS}`);
+    `${COOKIE}=${body}.${sign(body)}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${TTL_SECONDS}`);
 }
 
 export function endSession(res) {
   res.setHeader('Set-Cookie', `${COOKIE}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0`);
 }
 
-export function isAdmin(req) {
-  if (!password()) return false;
-  const raw = req.headers.cookie || '';
-  const pair = raw.split(/;\s*/).find(c => c.startsWith(COOKIE + '='));
-  if (!pair) return false;
-  const [expires, sig] = pair.slice(COOKIE.length + 1).split('.');
-  if (!expires || !sig) return false;
-  const expected = Buffer.from(sign(expires));
+/** The logged-in person, or null. */
+export async function getUser(req) {
+  if (!dbReady()) return null;
+  const pair = (req.headers.cookie || '').split(/;\s*/).find(c => c.startsWith(COOKIE + '='));
+  if (!pair) return null;
+  const parts = pair.slice(COOKIE.length + 1).split('.');
+  if (parts.length !== 4) return null;
+  const [id, version, expires, sig] = parts;
+  const expected = Buffer.from(sign([id, version, expires].join('.')));
   const given = Buffer.from(sig);
-  if (expected.length !== given.length || !crypto.timingSafeEqual(expected, given)) return false;
-  return Number(expires) > Date.now() / 1000;
+  if (expected.length !== given.length || !crypto.timingSafeEqual(expected, given)) return null;
+  if (!(Number(expires) > Date.now() / 1000)) return null;
+
+  const [row] = await select('staff', `select=id,name,email,role,perms,session_v&id=${eq(id)}`);
+  if (!row || row.session_v !== Number(version)) return null;
+  const can = {};
+  for (const p of PERMS) can[p] = row.role !== 'manager' || Boolean(row.perms && row.perms[p]);
+  can.refund = row.role === 'owner';
+  can.team = row.role !== 'manager';
+  return { id: row.id, name: row.name, email: row.email, role: row.role, version: row.session_v, can };
 }

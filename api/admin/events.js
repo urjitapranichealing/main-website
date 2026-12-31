@@ -2,7 +2,7 @@
 //   GET                                                   -> { events }   (with next / ended worked out)
 //   POST   { event, imageUrl }                            create
 //   PUT    { id, event, imageUrl, removeImage }           update
-//   PATCH  { id, status }                                 move between upcoming / past
+//   PATCH  { id, status } or { id, hidden }                move between upcoming / past, or show / hide
 //   DELETE ?id=...                                        delete
 import crypto from 'node:crypto';
 import { route, HttpError } from '../_lib/http.js';
@@ -65,10 +65,14 @@ export default route({
   },
 
   async PATCH(req) {
-    const { id, status } = req.body || {};
+    const { id, status, hidden } = req.body || {};
     const all = await load();
     const i = find(all, id);
-    all[i].status = status === 'past' ? 'past' : 'upcoming';
+    if (typeof hidden === 'boolean') {
+      if (hidden) all[i].hidden = true; else delete all[i].hidden;
+    } else {
+      all[i].status = status === 'past' ? 'past' : 'upcoming';
+    }
     all[i].updatedAt = new Date().toISOString();
     await writeJSON(EVENTS_FILE, all);
     return { event: all[i], events: sortedForAdmin(all) };
@@ -83,4 +87,4 @@ export default route({
     await removeImage(gone.image);
     return { events: sortedForAdmin(all) };
   },
-}, { admin: true });
+}, { admin: true, perm: 'events' });

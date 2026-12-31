@@ -1,6 +1,7 @@
 // All persistent data lives in a PUBLIC Vercel Blob store:
 //   data/events.json, data/gallery.json  - the content
-//   events/*, gallery/*                  - the photos
+//   events/*, gallery/*, products/*      - the photos
+// Customer orders are NOT kept here. They are in the private Supabase database (see db.js).
 import { put, list, del } from '@vercel/blob';
 import { HttpError } from './http.js';
 
@@ -51,6 +52,6 @@ export function isOwnedImage(url, folder) {
 }
 
 export async function removeImage(url) {
-  if (!url || !(isOwnedImage(url, 'events') || isOwnedImage(url, 'gallery'))) return;
+  if (!url || !['events', 'gallery', 'products'].some(f => isOwnedImage(url, f))) return;
   try { await del(url); } catch (e) { console.warn('Could not delete old image', e && e.message); }
 }
